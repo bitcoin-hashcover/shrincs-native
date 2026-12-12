@@ -12,20 +12,31 @@ extern void sha256_precomp_r4_both_shani(
     void *ctx512,
     uint32_t *r4_shani_or_null
 );
-extern void sha256_tweak_T_and_fxmss_mid_shani(
+extern void sha256_tweak_T_rem_and_fxmss_mid_shani(
     const uint32_t mid_shani[8],
-    const uint8_t *t_blocks_9,
-    uint32_t height_and_depth,
+    const uint32_t cur_t_st[8],
+    const uint8_t *t_blocks_cur,
+    uint32_t h_d_nrem,
     uint64_t leaf_index,
     const uint8_t *auth_path,
     uint8_t out_root[16]
 );
-extern void sha256_tweak_T_and_xmss_mid_shani(
+extern void sha256_tweak_T_rem_and_xmss_mid_shani(
     const uint32_t mid_shani[8],
-    const uint8_t *tsl_blocks_10,
-    uint32_t leaf_index,
+    const uint32_t cur_t_st[8],
+    const uint8_t *tsl_buf,
+    uint32_t li_and_tpos,
     const uint8_t *xmss_auth,
     uint8_t out_root[16]
+);
+extern void sha256_t_and_wots1_2x_shani(
+    uint32_t t_st[8],
+    const uint8_t *t_blk,
+    const uint32_t r4_shani[20],
+    uint32_t chain_idx,
+    uint32_t start_step,
+    uint32_t steps,
+    uint8_t node[16]
 );
 extern void sha256_wots_chain1_shani(
     const uint32_t r4_ctx[20],
@@ -89,9 +100,7 @@ extern uint32_t sha256_wots_lpt_avx512(
     const avx512_r4_ctx_t *ctx,
     const uint8_t *sig_chains,
     const uint8_t *indexes,
-    const uint8_t *q_id,
-    const uint8_t *q_rem,
-    uint32_t q_len,
+    uint32_t chain_count,
     uint8_t *wots_pk,
     uint8_t *tail_out
 );
@@ -181,96 +190,107 @@ static inline uint64_t pack_adrs_w23(uint64_t tree_index, uint8_t type, uint32_t
     return ((uint64_t)w3 << 32) | (uint64_t)w2;
 }
 
-/* Pure-ASM WOTS-LPT scheduler + zero-STLF SHA-NI r4 precomp & tail handoff! */
-static __attribute__((noinline, optimize("no-tree-loop-distribute-patterns"))) void avx512_run_wots_chains(
+/* Pure-ASM fused AVX-512VBMI2 bucket sort + WOTS-LPT + 2-way T||WOTS tail overlap!
+ * Runs AVX-512 WOTS chains into t_buf + 22, then hides ALL SHA-NI tail hashes
+ * inside the idle 50% SHA-NI pipeline of T_sf / T_sl prefix blocks!
+ * Returns t_pos (number of T blocks already compressed into t_st[0..7]). */
+static __attribute__((noinline, noclone, optimize("no-tree-loop-distribute-patterns"))) uint32_t avx512_run_wots_and_t_prefix(
     const uint32_t mid_pair[16],
     uint64_t adrs_w01,
     uint64_t adrs_w23,
     const uint8_t *sig_chains,
     const uint8_t *indexes,
     uint32_t chain_count,
-    uint8_t *wots_pk
+    uint8_t *t_buf,
+    uint32_t t_st[8]
 ) {
-    uint64_t bucket_mask[16] __attribute__((aligned(16)));
-    __m128i z0 = _mm_setzero_si128();
-    _mm_store_si128((__m128i *)&bucket_mask[0], z0);
-    _mm_store_si128((__m128i *)&bucket_mask[2], z0);
-    _mm_store_si128((__m128i *)&bucket_mask[4], z0);
-    _mm_store_si128((__m128i *)&bucket_mask[6], z0);
-    _mm_store_si128((__m128i *)&bucket_mask[8], z0);
-    _mm_store_si128((__m128i *)&bucket_mask[10], z0);
-    _mm_store_si128((__m128i *)&bucket_mask[12], z0);
-    _mm_store_si128((__m128i *)&bucket_mask[14], z0);
-
-    for (uint32_t i = 0; i < chain_count; ++i) {
-        uint8_t rem = (uint8_t)(15u - indexes[i]);
-        if (rem == 0) {
-            memcpy(wots_pk + i * 16u, sig_chains + i * 16u, 16);
-        } else {
-            bucket_mask[rem] |= (1ULL << i);
-        }
-    }
-
-    uint8_t q_id[36];
-    uint8_t q_rem[36];
-    uint32_t q_len = 0;
-    for (int r = 15; r >= 1; --r) {
-        uint64_t m = bucket_mask[r];
-        while (m) {
-            uint32_t cid = (uint32_t)__builtin_ctzll(m);
-            m &= m - 1ULL;
-            q_id[q_len] = (uint8_t)cid;
-            q_rem[q_len] = (uint8_t)r;
-            q_len++;
-        }
-    }
-
-    if (q_len == 0) return;
-
     avx512_r4_ctx_t ctx512;
     uint32_t r4_shani[20];
     sha256_precomp_r4_both_shani(mid_pair, adrs_w01, adrs_w23, &ctx512, r4_shani);
 
-    /* Single uninterrupted pure-ASM AVX-512 call (ZERO vzeroupper between refills!) */
-    uint8_t tail_meta[16] __attribute__((aligned(16)));
+    /* Copy initial mid_shani -> t_st */
+    memcpy(t_st, mid_pair + 8, 32);
+
+    /* Single uninterrupted pure-ASM AVX-512 call: fused VBMI2 sort + LPT loop! */
+    uint8_t tail_meta[48] __attribute__((aligned(16)));
     uint32_t n_tail = sha256_wots_lpt_avx512(
-        &ctx512, sig_chains, indexes, q_id, q_rem, q_len, wots_pk, tail_meta
+        &ctx512, sig_chains, indexes, chain_count, t_buf + 22, tail_meta
     );
 
-    if (n_tail == 0) return;
+    if (n_tail == 0) return 0u;
 
+    uint8_t *wots_pk = t_buf + 22;
     if (n_tail == 1u) {
-        uint32_t cid = tail_meta[0];
-        sha256_wots_chain1_shani(r4_shani, cid, tail_meta[1], tail_meta[2], wots_pk + cid * 16u);
-        return;
+        uint32_t c0 = tail_meta[0], s0 = tail_meta[1], r0 = tail_meta[2];
+        uint32_t ready_t = (22u + (c0 << 4)) >> 6;
+        if (ready_t > 0u) {
+            uint32_t st = (r0 < ready_t) ? r0 : ready_t;
+            sha256_t_and_wots1_2x_shani(t_st, t_buf, r4_shani, c0, s0, st, wots_pk + (c0 << 4));
+            if (r0 > st) sha256_wots_chain1_shani(r4_shani, c0, s0 + st, r0 - st, wots_pk + (c0 << 4));
+            return st;
+        }
+        sha256_wots_chain1_shani(r4_shani, c0, s0, r0, wots_pk + (c0 << 4));
+        return 0u;
     }
 
-    uint32_t next = 2u;
-    uint32_t ca = tail_meta[0], sa = tail_meta[1], ra = tail_meta[2];
-    uint32_t cb = tail_meta[4], sb = tail_meta[5], rb = tail_meta[6];
-    for (;;) {
-        uint32_t st = (ra < rb) ? ra : rb;
-        sha256_wots_chain2_shani(r4_shani, ca, sa, cb, sb, st, wots_pk + ca * 16u, wots_pk + cb * 16u);
-        sa += st; ra -= st;
-        sb += st; rb -= st;
-        if (ra == 0 && next < n_tail) {
-            ca = tail_meta[next * 4u + 0u];
-            sa = tail_meta[next * 4u + 1u];
-            ra = tail_meta[next * 4u + 2u];
-            next++;
+    /* Sort tail_meta by cid ASCENDING (n_tail <= 7) so tail_meta[0] is ALWAYS
+     * the lowest-cid pending chain, maximizing ready_T_blks as early as possible! */
+    uint32_t cid[12], step[12], rem[12];
+    for (uint32_t i = 0; i < n_tail; ++i) {
+        uint32_t c = tail_meta[i * 4u + 0u];
+        uint32_t s = tail_meta[i * 4u + 1u];
+        uint32_t r = tail_meta[i * 4u + 2u];
+        uint32_t j = i;
+        while (j > 0 && cid[j - 1] > c) {
+            cid[j] = cid[j - 1]; step[j] = step[j - 1]; rem[j] = rem[j - 1];
+            j--;
         }
-        if (rb == 0 && next < n_tail) {
-            cb = tail_meta[next * 4u + 0u];
-            sb = tail_meta[next * 4u + 1u];
-            rb = tail_meta[next * 4u + 2u];
-            next++;
-        }
-        if (ra == 0 || rb == 0) {
-            if (ra > 0) sha256_wots_chain1_shani(r4_shani, ca, sa, ra, wots_pk + ca * 16u);
-            else if (rb > 0) sha256_wots_chain1_shani(r4_shani, cb, sb, rb, wots_pk + cb * 16u);
-            break;
+        cid[j] = c; step[j] = s; rem[j] = r;
+    }
+
+    uint32_t t_pos = 0u;
+    uint32_t head = 0u;
+    uint32_t live = n_tail;
+
+    while (live > 0) {
+        while (rem[head] == 0) head++;
+        uint32_t c0 = cid[head];
+        uint32_t ready_t = (22u + (c0 << 4)) >> 6;
+
+        if (t_pos < ready_t) {
+            /* Hide tail chain c0 inside idle 50% SHA-NI pipeline of T blocks t_pos..ready_t-1! */
+            uint32_t avail = ready_t - t_pos;
+            uint32_t st = (rem[head] < avail) ? rem[head] : avail;
+            sha256_t_and_wots1_2x_shani(
+                t_st, t_buf + (t_pos << 6), r4_shani,
+                c0, step[head], st, wots_pk + (c0 << 4)
+            );
+            t_pos += st;
+            step[head] += st;
+            rem[head] -= st;
+            if (rem[head] == 0) live--;
+        } else if (live >= 2u) {
+            /* Pair c0 (to unblock T ASAP!) with highest-rem other pending chain */
+            uint32_t best = head + 1u;
+            while (rem[best] == 0) best++;
+            for (uint32_t k = best + 1u; k < n_tail; ++k) {
+                if (rem[k] > rem[best]) best = k;
+            }
+            uint32_t st = (rem[head] < rem[best]) ? rem[head] : rem[best];
+            sha256_wots_chain2_shani(
+                r4_shani, c0, step[head], cid[best], step[best], st,
+                wots_pk + (c0 << 4), wots_pk + (cid[best] << 4)
+            );
+            step[head] += st; rem[head] -= st; if (rem[head] == 0) live--;
+            step[best] += st; rem[best] -= st; if (rem[best] == 0) live--;
+        } else {
+            sha256_wots_chain1_shani(r4_shani, c0, step[head], rem[head], wots_pk + (c0 << 4));
+            rem[head] = 0;
+            live = 0;
         }
     }
+
+    return t_pos;
 }
 
 static inline void convert_mid_to_shani(const uint32_t mid[8], uint32_t mid_shani[8]) {
@@ -294,6 +314,192 @@ static inline uint32_t unpack_nibbles_and_sum(const uint8_t in[16], uint8_t out[
     __m128i sum_bytes = _mm_add_epi8(hi, lo);
     __m128i sad = _mm_sad_epu8(sum_bytes, _mm_setzero_si128());
     return (uint32_t)_mm_cvtsi128_si32(sad) + (uint32_t)_mm_extract_epi16(sad, 4);
+}
+
+static __attribute__((noinline, cold)) void sf_prologue_slow_avx512(
+    const uint8_t *message, size_t message_len,
+    const uint8_t *ctx, size_t ctx_len,
+    const uint8_t *R,
+    const uint8_t pk_seed[16],
+    const uint8_t sl_root[16],
+    const uint8_t sf_root[16],
+    uint8_t leaf_height,
+    uint64_t leaf_index,
+    uint16_t counter,
+    uint32_t mid_pair[16],
+    uint8_t hashed[16]
+) {
+    if (ctx_len + message_len <= 512u) {
+        uint8_t inbuf[704] __attribute__((aligned(16)));
+        memcpy(inbuf, R, 16);
+        memcpy(inbuf + 16, pk_seed, 16);
+        memcpy(inbuf + 32, sf_root, 16);
+        inbuf[48] = leaf_height;
+        store_be64(inbuf + 49, leaf_index);
+        inbuf[57] = 0u;
+        inbuf[58] = (uint8_t)ctx_len;
+        size_t pos = 59u;
+        if (ctx_len > 0) { memcpy(inbuf + pos, ctx, ctx_len); pos += ctx_len; }
+        memcpy(inbuf + pos, sl_root, 16); pos += 16u;
+        if (message_len > 0) { memcpy(inbuf + pos, message, message_len); pos += message_len; }
+
+        size_t msg_total = pos;
+        __m128i z = _mm_setzero_si128();
+        _mm_storeu_si128((__m128i *)(inbuf + pos), z);
+        _mm_storeu_si128((__m128i *)(inbuf + pos + 16), z);
+        _mm_storeu_si128((__m128i *)(inbuf + pos + 32), z);
+        _mm_storeu_si128((__m128i *)(inbuf + pos + 48), z);
+        inbuf[pos] = 0x80u;
+        size_t padded = (pos + 9u + 63u) & ~(size_t)63u;
+        store_be64(inbuf + padded - 8u, (uint64_t)msg_total * 8u);
+
+        uint32_t h_and_c = (uint32_t)leaf_height | ((uint32_t)counter << 16);
+        sha256_sf_prologue_shani(pk_seed, inbuf, padded >> 6, leaf_index, h_and_c, mid_pair, hashed);
+        return;
+    }
+
+    uint8_t leaf[9];
+    leaf[0] = leaf_height;
+    store_be64(leaf + 1, leaf_index);
+
+    uint8_t pk_blk[64] __attribute__((aligned(64)));
+    memcpy(pk_blk, pk_seed, 16);
+    memset(pk_blk + 16, 0, 48);
+
+    uint8_t hdr[64];
+    memcpy(hdr, R, 16);
+    memcpy(hdr + 16, pk_seed, 16);
+    memcpy(hdr + 32, sf_root, 16);
+    memcpy(hdr + 48, leaf, 9);
+    hdr[57] = 0u;
+    hdr[58] = (uint8_t)ctx_len;
+
+    shani_stream_t hctx;
+    size_t hdr_fill = 5u;
+    if (ctx_len >= hdr_fill) {
+        memcpy(hdr + 59, ctx, hdr_fill);
+        sha256_2x_iv_1blk_shani(pk_blk, hdr, mid_pair, hctx.state);
+        hctx.count = 64u;
+        if (ctx_len > hdr_fill) stream_update(&hctx, ctx + hdr_fill, ctx_len - hdr_fill);
+        stream_update(&hctx, sl_root, 16);
+    } else {
+        if (ctx_len > 0) memcpy(hdr + 59, ctx, ctx_len);
+        size_t sl_take = hdr_fill - ctx_len;
+        memcpy(hdr + 59 + ctx_len, sl_root, sl_take);
+        sha256_2x_iv_1blk_shani(pk_blk, hdr, mid_pair, hctx.state);
+        hctx.count = 64u;
+        stream_update(&hctx, sl_root + sl_take, 16u - sl_take);
+    }
+    if (message_len > 0) stream_update(&hctx, message, message_len);
+    uint8_t inner[32];
+    stream_final(&hctx, inner);
+
+    uint8_t outer_blks[128] __attribute__((aligned(64)));
+    memcpy(outer_blks, R, 16);
+    memcpy(outer_blks + 16, pk_seed, 16);
+    memcpy(outer_blks + 32, inner, 32);
+    memcpy(outer_blks + 64, leaf, 9);
+    outer_blks[73] = 0x80u;
+    memset(outer_blks + 74, 0, 46);
+    store_be64(outer_blks + 120, 73ULL * 8ULL);
+    uint32_t ost[8];
+    memcpy(ost, SHA256_IV_512, 32);
+    sha256_compress_shani(ost, outer_blks, 2);
+
+    uint8_t gblk[64] __attribute__((aligned(64)));
+    gblk[0] = leaf_height;
+    store_be64(gblk + 1, leaf_index);
+    gblk[9] = ADRS_SF_WOTS_C_GRIND;
+    for (int i = 0; i < 8; ++i) store_be32(gblk + 10 + i * 4, ost[i]);
+    memset(gblk + 42, 0, 8);
+    gblk[50] = (uint8_t)(counter >> 8);
+    gblk[51] = (uint8_t)(counter & 0xffu);
+    gblk[52] = 0x80u;
+    gblk[53] = 0; gblk[54] = 0; gblk[55] = 0;
+    store_be64(gblk + 56, (uint64_t)(64 + 52) * 8u);
+    sha256_1blk_16_shani(mid_pair, gblk, hashed);
+    convert_mid_to_shani(mid_pair, mid_pair + 8);
+}
+
+static __attribute__((noinline, cold)) void sl_prologue_slow_avx512(
+    const uint8_t *message, size_t message_len,
+    const uint8_t *ctx, size_t ctx_len,
+    const uint8_t *R,
+    const uint8_t pk_seed[16],
+    const uint8_t sl_root[16],
+    const uint8_t sf_root[16],
+    uint32_t mid_pair[16],
+    uint8_t digest[32]
+) {
+    if (ctx_len + message_len <= 512u) {
+        uint8_t inbuf[704] __attribute__((aligned(16)));
+        memcpy(inbuf, R, 16);
+        memcpy(inbuf + 16, pk_seed, 16);
+        memcpy(inbuf + 32, sl_root, 16);
+        inbuf[48] = 0u;
+        inbuf[49] = (uint8_t)ctx_len;
+        size_t pos = 50u;
+        if (ctx_len > 0) { memcpy(inbuf + pos, ctx, ctx_len); pos += ctx_len; }
+        memcpy(inbuf + pos, sf_root, 16); pos += 16u;
+        if (message_len > 0) { memcpy(inbuf + pos, message, message_len); pos += message_len; }
+
+        size_t msg_total = pos;
+        __m128i z = _mm_setzero_si128();
+        _mm_storeu_si128((__m128i *)(inbuf + pos), z);
+        _mm_storeu_si128((__m128i *)(inbuf + pos + 16), z);
+        _mm_storeu_si128((__m128i *)(inbuf + pos + 32), z);
+        _mm_storeu_si128((__m128i *)(inbuf + pos + 48), z);
+        inbuf[pos] = 0x80u;
+        size_t padded = (pos + 9u + 63u) & ~(size_t)63u;
+        store_be64(inbuf + padded - 8u, (uint64_t)msg_total * 8u);
+
+        sha256_sl_prologue_shani(pk_seed, inbuf, padded >> 6, mid_pair, digest);
+        return;
+    }
+
+    uint8_t pk_blk[64] __attribute__((aligned(64)));
+    memcpy(pk_blk, pk_seed, 16);
+    memset(pk_blk + 16, 0, 48);
+
+    uint8_t hdr[64];
+    memcpy(hdr, R, 16);
+    memcpy(hdr + 16, pk_seed, 16);
+    memcpy(hdr + 32, sl_root, 16);
+    hdr[48] = 0u;
+    hdr[49] = (uint8_t)ctx_len;
+
+    shani_stream_t hctx;
+    size_t hdr_fill = 14u;
+    if (ctx_len >= hdr_fill) {
+        memcpy(hdr + 50, ctx, hdr_fill);
+        sha256_2x_iv_1blk_shani(pk_blk, hdr, mid_pair, hctx.state);
+        hctx.count = 64u;
+        if (ctx_len > hdr_fill) stream_update(&hctx, ctx + hdr_fill, ctx_len - hdr_fill);
+        stream_update(&hctx, sf_root, 16);
+    } else {
+        if (ctx_len > 0) memcpy(hdr + 50, ctx, ctx_len);
+        size_t sf_take = hdr_fill - ctx_len;
+        memcpy(hdr + 50 + ctx_len, sf_root, sf_take);
+        sha256_2x_iv_1blk_shani(pk_blk, hdr, mid_pair, hctx.state);
+        hctx.count = 64u;
+        stream_update(&hctx, sf_root + sf_take, 16u - sf_take);
+    }
+    if (message_len > 0) stream_update(&hctx, message, message_len);
+    uint8_t inner[32];
+    stream_final(&hctx, inner);
+
+    uint8_t outer_blks[128] __attribute__((aligned(64)));
+    memcpy(outer_blks, R, 16);
+    memcpy(outer_blks + 16, pk_seed, 16);
+    memcpy(outer_blks + 32, inner, 32);
+    memset(outer_blks + 64, 0, 56);
+    outer_blks[68] = 0x80u;
+    store_be64(outer_blks + 120, 68ULL * 8ULL);
+    uint32_t ost[8];
+    memcpy(ost, SHA256_IV_512, 32);
+    sha256_compress_shani(ost, outer_blks, 2);
+    for (int i = 0; i < 8; ++i) store_be32(digest + i * 4, ost[i]);
+    convert_mid_to_shani(mid_pair, mid_pair + 8);
 }
 
 static int verify_stateful_avx512(
@@ -327,101 +533,29 @@ static int verify_stateful_avx512(
     uint32_t mid_pair[16] __attribute__((aligned(16)));
     uint8_t hashed[16] __attribute__((aligned(16)));
 
-    if (__builtin_expect(ctx_len + message_len <= 512u, 1)) {
-        /* Fused single-call prologue: pk_seed midstate || H_msg_sf inner + outer + H_grind! */
-        uint8_t inbuf[704] __attribute__((aligned(16)));
+    if (__builtin_expect((ctx_len == 0u) & (message_len == 32u), 1)) {
+        /* Hot Bitcoin 32-byte message fast path: fixed 128B (2-block) stack buffer! */
+        uint8_t inbuf[128] __attribute__((aligned(16)));
+        __m128i z = _mm_setzero_si128();
         memcpy(inbuf, R, 16);
         memcpy(inbuf + 16, pk_seed, 16);
         memcpy(inbuf + 32, sf_root, 16);
         inbuf[48] = leaf_height;
         store_be64(inbuf + 49, leaf_index);
         inbuf[57] = 0u;
-        inbuf[58] = (uint8_t)ctx_len;
-        size_t pos = 59u;
-        if (__builtin_expect(ctx_len > 0, 0)) { memcpy(inbuf + pos, ctx, ctx_len); pos += ctx_len; }
-        memcpy(inbuf + pos, sl_root, 16); pos += 16u;
-        if (__builtin_expect(message_len == 32u, 1)) {
-            memcpy(inbuf + pos, message, 32);
-            pos += 32u;
-        } else if (message_len > 0) {
-            memcpy(inbuf + pos, message, message_len);
-            pos += message_len;
-        }
-
-        size_t msg_total = pos;
-        __m128i z = _mm_setzero_si128();
-        _mm_storeu_si128((__m128i *)(inbuf + pos), z);
-        _mm_storeu_si128((__m128i *)(inbuf + pos + 16), z);
-        _mm_storeu_si128((__m128i *)(inbuf + pos + 32), z);
-        _mm_storeu_si128((__m128i *)(inbuf + pos + 48), z);
-        inbuf[pos] = 0x80u;
-        size_t padded = (pos + 9u + 63u) & ~(size_t)63u;
-        store_be64(inbuf + padded - 8u, (uint64_t)msg_total * 8u);
+        inbuf[58] = 0u;
+        memcpy(inbuf + 59, sl_root, 16);
+        memcpy(inbuf + 75, message, 32);
+        _mm_store_si128((__m128i *)(inbuf + 112), z);
+        inbuf[107] = 0x80u;
+        inbuf[108] = 0u; inbuf[109] = 0u; inbuf[110] = 0u; inbuf[111] = 0u;
+        store_be64(inbuf + 120, 107ULL * 8ULL);
 
         uint32_t h_and_c = (uint32_t)leaf_height | ((uint32_t)counter << 16);
-        sha256_sf_prologue_shani(pk_seed, inbuf, padded >> 6, leaf_index, h_and_c, mid_pair, hashed);
+        sha256_sf_prologue_shani(pk_seed, inbuf, 2u, leaf_index, h_and_c, mid_pair, hashed);
     } else {
-        uint8_t leaf[9];
-        leaf[0] = leaf_height;
-        store_be64(leaf + 1, leaf_index);
-
-        uint8_t pk_blk[64] __attribute__((aligned(64)));
-        memcpy(pk_blk, pk_seed, 16);
-        memset(pk_blk + 16, 0, 48);
-
-        uint8_t hdr[64];
-        memcpy(hdr, R, 16);
-        memcpy(hdr + 16, pk_seed, 16);
-        memcpy(hdr + 32, sf_root, 16);
-        memcpy(hdr + 48, leaf, 9);
-        hdr[57] = 0u;
-        hdr[58] = (uint8_t)ctx_len;
-
-        shani_stream_t hctx;
-        size_t hdr_fill = 5u;
-        if (ctx_len >= hdr_fill) {
-            memcpy(hdr + 59, ctx, hdr_fill);
-            sha256_2x_iv_1blk_shani(pk_blk, hdr, mid_pair, hctx.state);
-            hctx.count = 64u;
-            if (ctx_len > hdr_fill) stream_update(&hctx, ctx + hdr_fill, ctx_len - hdr_fill);
-            stream_update(&hctx, sl_root, 16);
-        } else {
-            if (ctx_len > 0) memcpy(hdr + 59, ctx, ctx_len);
-            size_t sl_take = hdr_fill - ctx_len;
-            memcpy(hdr + 59 + ctx_len, sl_root, sl_take);
-            sha256_2x_iv_1blk_shani(pk_blk, hdr, mid_pair, hctx.state);
-            hctx.count = 64u;
-            stream_update(&hctx, sl_root + sl_take, 16u - sl_take);
-        }
-        if (message_len > 0) stream_update(&hctx, message, message_len);
-        uint8_t inner[32];
-        stream_final(&hctx, inner);
-
-        uint8_t outer_blks[128] __attribute__((aligned(64)));
-        memcpy(outer_blks, R, 16);
-        memcpy(outer_blks + 16, pk_seed, 16);
-        memcpy(outer_blks + 32, inner, 32);
-        memcpy(outer_blks + 64, leaf, 9);
-        outer_blks[73] = 0x80u;
-        memset(outer_blks + 74, 0, 46);
-        store_be64(outer_blks + 120, 73ULL * 8ULL);
-        uint32_t ost[8];
-        memcpy(ost, SHA256_IV_512, 32);
-        sha256_compress_shani(ost, outer_blks, 2);
-
-        uint8_t gblk[64] __attribute__((aligned(64)));
-        gblk[0] = leaf_height;
-        store_be64(gblk + 1, leaf_index);
-        gblk[9] = ADRS_SF_WOTS_C_GRIND;
-        for (int i = 0; i < 8; ++i) store_be32(gblk + 10 + i * 4, ost[i]);
-        memset(gblk + 42, 0, 8);
-        gblk[50] = (uint8_t)(counter >> 8);
-        gblk[51] = (uint8_t)(counter & 0xffu);
-        gblk[52] = 0x80u;
-        gblk[53] = 0; gblk[54] = 0; gblk[55] = 0;
-        store_be64(gblk + 56, (uint64_t)(64 + 52) * 8u);
-        sha256_1blk_16_shani(mid_pair, gblk, hashed);
-        convert_mid_to_shani(mid_pair, mid_pair + 8);
+        sf_prologue_slow_avx512(message, message_len, ctx, ctx_len, R, pk_seed, sl_root, sf_root,
+                                leaf_height, leaf_index, counter, mid_pair, hashed);
     }
 
     uint8_t indexes[WOTS_C_CHAIN_COUNT] __attribute__((aligned(16)));
@@ -434,11 +568,12 @@ static int verify_stateful_avx512(
     t_buf[9] = ADRS_SF_WOTS_C_PK;
     memset(t_buf + 10, 0, 12);
 
-    avx512_run_wots_chains(
+    uint32_t t_st[8] __attribute__((aligned(16)));
+    uint32_t t_pos = avx512_run_wots_and_t_prefix(
         mid_pair,
         pack_adrs_w01(leaf_height, leaf_index),
         pack_adrs_w23(leaf_index, ADRS_SF_WOTS_C_HASH, 0u),
-        wots_chains, indexes, WOTS_C_CHAIN_COUNT, t_buf + 22
+        wots_chains, indexes, WOTS_C_CHAIN_COUNT, t_buf, t_st
     );
 
     /* Pad 9-block T_sf (total = 534B) with 3x SSE stores (zero memset/vzeroupper!) */
@@ -449,10 +584,13 @@ static int verify_stateful_avx512(
     t_buf[534] = 0x80u;
     store_be64(t_buf + 568, (uint64_t)(64u + 534u) * 8u);
 
-    /* Fused T_sf (9 blocks) + FXMSS Merkle path (zero intermediate bswap/store/call!) */
+    /* Fused remaining T_sf blocks + FXMSS Merkle path! */
     uint8_t node[16];
-    uint32_t h_and_d = (uint32_t)leaf_height | (leaf_depth << 8);
-    sha256_tweak_T_and_fxmss_mid_shani(mid_pair + 8, t_buf, h_and_d, leaf_index, auth_path, node);
+    uint32_t n_rem = 9u - t_pos;
+    uint32_t h_d_nrem = (uint32_t)leaf_height | (leaf_depth << 8) | (n_rem << 24);
+    sha256_tweak_T_rem_and_fxmss_mid_shani(
+        mid_pair + 8, t_st, t_buf + (t_pos << 6), h_d_nrem, leaf_index, auth_path, node
+    );
 
     return memcmp(node, sf_root, 16) == 0;
 }
@@ -475,79 +613,24 @@ static int verify_stateless_avx512(
     uint32_t mid_pair[16] __attribute__((aligned(16)));
     uint8_t digest[32] __attribute__((aligned(16)));
 
-    if (__builtin_expect(ctx_len + message_len <= 512u, 1)) {
-        uint8_t inbuf[704] __attribute__((aligned(16)));
+    if (__builtin_expect((ctx_len == 0u) & (message_len == 32u), 1)) {
+        uint8_t inbuf[128] __attribute__((aligned(16)));
+        __m128i z = _mm_setzero_si128();
         memcpy(inbuf, R, 16);
         memcpy(inbuf + 16, pk_seed, 16);
         memcpy(inbuf + 32, sl_root, 16);
         inbuf[48] = 0u;
-        inbuf[49] = (uint8_t)ctx_len;
-        size_t pos = 50u;
-        if (__builtin_expect(ctx_len > 0, 0)) { memcpy(inbuf + pos, ctx, ctx_len); pos += ctx_len; }
-        memcpy(inbuf + pos, sf_root, 16); pos += 16u;
-        if (__builtin_expect(message_len == 32u, 1)) {
-            memcpy(inbuf + pos, message, 32);
-            pos += 32u;
-        } else if (message_len > 0) {
-            memcpy(inbuf + pos, message, message_len);
-            pos += message_len;
-        }
+        inbuf[49] = 0u;
+        memcpy(inbuf + 50, sf_root, 16);
+        memcpy(inbuf + 66, message, 32);
+        _mm_storeu_si128((__m128i *)(inbuf + 98), z);
+        _mm_store_si128((__m128i *)(inbuf + 112), z);
+        inbuf[98] = 0x80u;
+        store_be64(inbuf + 120, 98ULL * 8ULL);
 
-        size_t msg_total = pos;
-        __m128i z = _mm_setzero_si128();
-        _mm_storeu_si128((__m128i *)(inbuf + pos), z);
-        _mm_storeu_si128((__m128i *)(inbuf + pos + 16), z);
-        _mm_storeu_si128((__m128i *)(inbuf + pos + 32), z);
-        _mm_storeu_si128((__m128i *)(inbuf + pos + 48), z);
-        inbuf[pos] = 0x80u;
-        size_t padded = (pos + 9u + 63u) & ~(size_t)63u;
-        store_be64(inbuf + padded - 8u, (uint64_t)msg_total * 8u);
-
-        sha256_sl_prologue_shani(pk_seed, inbuf, padded >> 6, mid_pair, digest);
+        sha256_sl_prologue_shani(pk_seed, inbuf, 2u, mid_pair, digest);
     } else {
-        uint8_t pk_blk[64] __attribute__((aligned(64)));
-        memcpy(pk_blk, pk_seed, 16);
-        memset(pk_blk + 16, 0, 48);
-
-        uint8_t hdr[64];
-        memcpy(hdr, R, 16);
-        memcpy(hdr + 16, pk_seed, 16);
-        memcpy(hdr + 32, sl_root, 16);
-        hdr[48] = 0u;
-        hdr[49] = (uint8_t)ctx_len;
-
-        shani_stream_t hctx;
-        size_t hdr_fill = 14u;
-        if (ctx_len >= hdr_fill) {
-            memcpy(hdr + 50, ctx, hdr_fill);
-            sha256_2x_iv_1blk_shani(pk_blk, hdr, mid_pair, hctx.state);
-            hctx.count = 64u;
-            if (ctx_len > hdr_fill) stream_update(&hctx, ctx + hdr_fill, ctx_len - hdr_fill);
-            stream_update(&hctx, sf_root, 16);
-        } else {
-            if (ctx_len > 0) memcpy(hdr + 50, ctx, ctx_len);
-            size_t sf_take = hdr_fill - ctx_len;
-            memcpy(hdr + 50 + ctx_len, sf_root, sf_take);
-            sha256_2x_iv_1blk_shani(pk_blk, hdr, mid_pair, hctx.state);
-            hctx.count = 64u;
-            stream_update(&hctx, sf_root + sf_take, 16u - sf_take);
-        }
-        if (message_len > 0) stream_update(&hctx, message, message_len);
-        uint8_t inner[32];
-        stream_final(&hctx, inner);
-
-        uint8_t outer_blks[128] __attribute__((aligned(64)));
-        memcpy(outer_blks, R, 16);
-        memcpy(outer_blks + 16, pk_seed, 16);
-        memcpy(outer_blks + 32, inner, 32);
-        memset(outer_blks + 64, 0, 56);
-        outer_blks[68] = 0x80u;
-        store_be64(outer_blks + 120, 68ULL * 8ULL);
-        uint32_t ost[8];
-        memcpy(ost, SHA256_IV_512, 32);
-        sha256_compress_shani(ost, outer_blks, 2);
-        for (int i = 0; i < 8; ++i) store_be32(digest + i * 4, ost[i]);
-        convert_mid_to_shani(mid_pair, mid_pair + 8);
+        sl_prologue_slow_avx512(message, message_len, ctx, ctx_len, R, pk_seed, sl_root, sf_root, mid_pair, digest);
     }
 
     /* Branchless bswap64 unpack of tree_index (36b), leaf_index (9b), and 10x 13-bit FORS indices! */
@@ -620,15 +703,18 @@ static int verify_stateless_avx512(
         tsl_buf[9] = ADRS_SL_WOTS_TW_PK;
         store_be32(tsl_buf + 10, leaf_index);
 
-        avx512_run_wots_chains(
+        uint32_t t_st[8] __attribute__((aligned(16)));
+        uint32_t t_pos = avx512_run_wots_and_t_prefix(
             mid_pair,
             pack_adrs_w01((uint8_t)layer, tree_index),
             pack_adrs_w23(tree_index, ADRS_SL_WOTS_TW_HASH, leaf_index),
-            wots_sig, indexes, WOTS_TW_CHAIN_COUNT, tsl_buf + 22
+            wots_sig, indexes, WOTS_TW_CHAIN_COUNT, tsl_buf, t_st
         );
 
-        /* Fused T_sl (10 blocks) + XMSS r4 precomp + 9-level XMSS path! */
-        sha256_tweak_T_and_xmss_mid_shani(mid_pair + 8, tsl_buf, leaf_index, xmss_auth, cur_msg);
+        /* Fused remaining T_sl blocks + XMSS r4 precomp + 9-level XMSS path! */
+        sha256_tweak_T_rem_and_xmss_mid_shani(
+            mid_pair + 8, t_st, tsl_buf, leaf_index | (t_pos << 16), xmss_auth, cur_msg
+        );
 
         leaf_index = (uint32_t)(tree_index & ((1u << SPHX_XMSS_HEIGHT) - 1u));
         tree_index >>= SPHX_XMSS_HEIGHT;

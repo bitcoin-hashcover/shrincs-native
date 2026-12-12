@@ -3,7 +3,7 @@
 **Target Hardware:** AMD Ryzen 9 9950X3D2 (Zen 5, 16C/32T, 192 MiB L3, SHA-NI + AVX-512F/DQ/BW/VL/VBMI2 + AVX2 + BMI2)  
 **Compiler:** GCC 14.2.0 (`-O3 -Wall -Wextra -Werror -std=c11`)  
 **Spec Target:** [`SHRINCS/shrincs-bip`](https://github.com/SHRINCS/shrincs-bip) (`main`, draft BIP PR #2407; official vector fingerprint `d63891b6bbc7076b8e7b2b7e8c8e6a8ed346d45f1b2f77c2d37f49a9e21c364a`)  
-**Measurement:** One core pinned with `sched_setaffinity` (Core 2, CPPC preferred core), wall-clock nanoseconds via `CLOCK_MONOTONIC_RAW`. Re-measured 2026-12-12 after the review that fixed the `avx2` and `shani` portability bugs.
+**Measurement:** One core pinned with `sched_setaffinity` (Core 2, CPPC preferred core), wall-clock nanoseconds via `CLOCK_MONOTONIC_RAW`. Re-measured 2026-12-12 in a single quiet pass (`< 3.5%` host CPU busy) after Optimization Loop 2 (Iterations 13-19).
 
 ---
 
@@ -37,25 +37,27 @@ A second quiet core (Core 13) gave 9.4x and 1.44x. With the sibling busy, the sa
 
 ## Per-Backend Results (`make bench`, Same Signature Repeated, Quiet Core 2)
 
-All four backends pass **591/591** correctness checks (21 positive vectors including all 6 official BIP vectors and edge cases, plus 570 negative tamper/truncation/bounds tests). The `avx2` and `shani` backends additionally pass under `qemu-x86_64 -cpu Haswell`, `-cpu Denverton` and `-cpu EPYC-Rome`.
+All four backends pass **591/591** correctness checks (21 positive vectors including all 6 official BIP vectors and edge cases, plus 570 negative tamper/truncation/bounds tests). The `avx2` and `shani` backends additionally pass under `qemu-x86_64 -cpu Haswell` and `-cpu Denverton` (SHA-NI without AVX or BMI2). Measured in a single quiet pass (`0.42%-3.33%` host CPU busy):
 
 | Backend | `sf_uxmss_q0` (548 B) | `sf_uxmss_q10` (709 B) | `sf_bxmss_d5` (612 B) | `sf_uxmss_q100` (2,155 B) | `sf_uxmss_q255` (4,619 B) | `sl_fallback_AVG(4)` (5,777 B) |
 |---|---:|---:|---:|---:|---:|---:|
-| **`scalar`** (portable C11) | 41,343 ns (24.2k/s) | 42,963 ns (23.3k/s) | 41,996 ns (23.8k/s) | 57,629 ns (17.4k/s) | 82,100 ns (12.2k/s) | 269,919 ns (3.7k/s) |
-| **`avx2`** (8-way x86-64 ASM) | 8,560 ns (116.8k/s) | 10,087 ns (99.1k/s) | 9,143 ns (109.4k/s) | 23,616 ns (42.3k/s) | 46,753 ns (21.4k/s) | 58,058 ns (17.2k/s) |
-| **`shani`** (2-way SHA-NI ASM) | 4,675 ns (213.9k/s) | 5,081 ns (196.8k/s) | 4,827 ns (207.2k/s) | 7,524 ns (132.9k/s) | 11,848 ns (84.4k/s) | 31,024 ns (32.2k/s) |
-| **`avx512+shani`** (16-way + SHA-NI ASM) | **1,956 ns** (**511.2k/s**) | **2,263 ns** (**441.9k/s**) | **2,208 ns** (**452.9k/s**) | **4,751 ns** (**210.5k/s**) | **9,143 ns** (**109.4k/s**) | **13,639 ns** (**73.3k/s**) |
+| **`scalar`** (portable C11) | 39,033 ns (25.6k/s) | 40,583 ns (24.6k/s) | 39,679 ns (25.2k/s) | 54,170 ns (18.5k/s) | 77,450 ns (12.9k/s) | 255,619 ns (3.9k/s) |
+| **`avx2`** (8-way x86-64 ASM) | 8,110 ns (123.3k/s) | 9,532 ns (104.9k/s) | 8,659 ns (115.5k/s) | 22,311 ns (44.8k/s) | 44,173 ns (22.6k/s) | 54,714 ns (18.3k/s) |
+| **`shani`** (2-way SHA-NI ASM) | 4,313 ns (231.9k/s) | 4,649 ns (215.1k/s) | 4,430 ns (225.7k/s) | 6,723 ns (148.7k/s) | 10,409 ns (96.1k/s) | 28,481 ns (35.1k/s) |
+| **`avx512+shani`** (16-way + SHA-NI ASM) | **1,801 ns** (**555.2k/s**) | **2,082 ns** (**480.3k/s**) | **2,021 ns** (**494.8k/s**) | **4,182 ns** (**239.1k/s**) | **7,911 ns** (**126.4k/s**) | **12,438 ns** (**80.4k/s**) |
 
 ---
 
-## Other SHRINCS Implementations (Core 2, Quiet Sibling)
+## Other Implementations (Same Quiet Core 2 Pass, `< 3.5%` CPU Busy)
 
-| Implementation | Stateful first sig (548 B) | Stateless (5,777 B) | `avx512+shani` speedup | Notes |
+| Implementation | Stateful first sig (548 B) | Stateless (5,777 B) | `avx512+shani` ratio | Notes |
 |---|---:|---:|---:|---|
-| `jonasnick/shrincs-bench` (8-lane + Bitcoin Core SHA-NI) | 8,510 ns | 54,780 ns | **4.0x / 3.9x** | its own 64 distinct signatures per set; in-process BIP-340 read 21.3 / 20.8 us |
-| `jonasnick/shrincs-bench` (1-way Bitcoin Core SHA-NI) | 11,500 ns | 69,030 ns | 5.3x / 5.0x | as above |
-| `21Fruits/shrincs-c` (portable C, `-O3 -march=native`) | 40,867 ns | 268,056 ns | 19.0x / 19.3x | same signature repeated; equal to our `scalar` within noise |
-| `SHRINCS/libshrincs` (`-O3 -march=native`) | 72,239 ns | N/A | -- | WOTS+C leaf only, so not a comparable full verification |
+| `jonasnick/shrincs-bench` (8-lane + Bitcoin Core SHA-NI) | 8,120 ns | 52,630 ns | **4.51x / 4.23x** | 16-64 distinct sigs per set; in-process BIP-340 read 20.32-20.46 us |
+| `jonasnick/shrincs-bench` (1-way Bitcoin Core SHA-NI) | 10,990 ns | 67,490 ns | 6.10x / 5.43x | as above |
+| `bitcoin-core/secp256k1` (`bench schnorrsig_verify`, 64 B) | 21,800 ns | -- | **12.1x / 1.75x** | same signature repeated; raw sig/s (SHRINCS sigs are 8.6x-90x larger) |
+| `bitcoin-core/secp256k1` (`bench ecdsa_verify`, 71-72 B) | 21,500 ns | -- | **11.9x / 1.73x** | same signature repeated; raw sig/s |
+| `21Fruits/shrincs-c` (portable C, `-O3 -march=native`) | 38,857 ns | 254,921 ns | 21.6x / 20.5x | same signature repeated; equal to our `scalar` within noise |
+| `SHRINCS/libshrincs` (`-O3 -march=native`) | 69,434 ns | N/A | -- | WOTS+C leaf only, so not a comparable full verification |
 | `AppliedPQC/shrincs-rs` (Rust, portable SHA-256) | ~180,000 ns | ~1,100,000 ns | -- | their README, shared 4-vCPU Xeon; different hardware, no ratio given |
 
 `jonasnick/shrincs-bench` is a measurement harness ("nothing here is production code") pinned to an earlier draft revision: the current reference implementation accepts its stateless vectors but rejects its stateful ones. The hashing workload is the same size, so the timing comparison is still meaningful, but it is not the same spec revision.
@@ -83,14 +85,23 @@ Historical record from the development session: same-signature medians taken at 
 | 9 | Zero-STLF `lane_rem` in `xmm15 {%k1}` + 4×4 in-lane init transpose + pre-converted `mid_shani` | 1,872 ns | 2,101 ns | 4,521 ns | 8,674 ns | 13,025 ns | 591/591 |
 | 10 | Zero-cross-lane-permute 4×4 FORS transpose + `bswap64` FORS index unpack | 1,866 ns | 2,103 ns | 4,511 ns | 8,673 ns | 13,008 ns | 591/591 |
 | 11 | SHA-NI `precomp_r4_both` + fused `T_sf+FXMSS` & `T_sl+XMSS` + zero-`vzeroupper` C wrapper | 1,858 ns | 2,091 ns | 4,502 ns | 8,664 ns | 12,884 ns | 591/591 |
-| **12** | **Register-arg `(w01, w23)` zero-STLF `precomp_r4_both` + SSE `bucket_mask` zeroing** | **1,856 ns** | **2,091 ns** | **4,502 ns** | **8,661 ns** | **12,866 ns** | **591/591** |
+| 12 | Register-arg `(w01, w23)` zero-STLF `precomp_r4_both` + SSE `bucket_mask` zeroing | 1,856 ns | 2,091 ns | 4,502 ns | 8,661 ns | 12,866 ns | 591/591 |
+| 13 | Super-pipelined FXMSS & XMSS SHA-NI (overlapped next-level r0..3 in r48..51 + direct `st0/st1` shuffles) | 1,857 ns | 2,090 ns | 4,439 ns | 8,492 ns | 12,820 ns | 591/591 |
+| 14 | *(Reverted)* 32-way `W`-cached `RND17` hybrid WOTS-TW (L1i/Op-Cache overflow) | *(regressed)* | — | — | — | — | reverted |
+| 15 | L1i/Op-Cache diet (`53.9 -> 33.5 KiB`, shared SHA-NI & `r32..63` helpers, compile-time `s0(816)/s0(944)`, FORS `W14=0` prune) | 1,838 ns | 2,063 ns | 4,416 ns | 8,548 ns | 12,744 ns | 591/591 |
+| 16 | Fused AVX-512VBMI2 `vpcmpeqb` + `vpcompressb` branchless bucket sort + `thr=8` + outlined cold `>512B` prologue | 1,811 ns | 2,051 ns | 4,401 ns | 8,472 ns | 12,665 ns | 591/591 |
+| 17 | 2-way `T_sf`/`T_sl \|\| WOTS` tail overlap (`sha256_t_and_wots1_2x_shani` hiding stragglers in idle 50% SHA-NI slots) | 1,810 ns | 2,019 ns | 4,396 ns | 8,466 ns | 12,548 ns | 591/591 |
+| 18 | Overlapped `outer block 0` rounds `0..7` (`R \|\| pk_seed`) in `inner` final block + `n_tail==1` fast path | 1,801 ns | 2,026 ns | 4,397 ns | 8,465 ns | 12,606 ns | 591/591 |
+| **19** | **Algebraic-split `sha256msg2` (`psrldq $4` off critical path + deferred lane-3 add, `-2.24 ns/blk` on Zen 5!)** | **1,801 ns** | **2,021 ns** | **4,182 ns** | **7,911 ns** | **12,438 ns** | **591/591** |
+| 20 | *(Reverted)* Fused `T_k` + 5-layer `precomp_r4` (960 B stack + serialized GPR prep inside `T_k`) | *(regressed)* | — | — | — | — | reverted |
 
 ---
 
 ## Key Architectural & Microarchitectural Wins
 
-1. **Zero-Spill 32-ZMM 16-Way SHA-256 (`src/asm/sha256_avx512.S`):** All 8 working state words (`zmm0..7`), all 16 message-schedule words (`zmm8..23`), and scratch (`zmm24..31`) reside in ZMM registers with zero stack spills. Splitting `RND512` to a **3-cycle critical path** on both `e->e` and `a->a` recurrences runs at roughly 97-101 ns per 16 hashes (about 6 ns/hash) in a standalone microbenchmark on this host.
-2. **Domain-Specific SHA-256 Pruning:** Precomputes the single `pk_seed` midstate once per verification, skips rounds `0..3` across WOTS+C, WOTS-TW, FORS `F`/`H`, and all 9 XMSS Merkle levels, prunes `W[10..14]=0` in `F` and `W14=0` in `H`, and shares `.Lf16_core_regs` for FORS level 0 to stay within the 32 KiB L1i / Op Cache.
-3. **Pure-ASM Zero-STLF WOTS-LPT Hybrid Scheduler:** Runs 16 chains dynamically via Longest-Processing-Time scheduling inside a single uninterrupted AVX-512 call, patching refilled chains directly into live `zmm0..5` (`vpbroadcastd {%k1}`) and `xmm15` (`vpbroadcastb {%k1}`) with zero narrow-store-to-wide-load STLF stalls, then hands off the final `<= 4` straggler chains to 2-way interleaved SHA-NI.
-4. **Fused SHA-NI Pipelines (`src/asm/sha256_shani.S`):** Fuses `pk_seed || H_msg + H_grind` prologues, overlaps `sha256rnds2` round-4 precomputation with GPR message-schedule constant calculation using zero-memory `(w01, w23)` register args, and fuses `T_sf + FXMSS` and `T_sl + XMSS` directly in host-endian XMM registers with branchless `pblendvb` Merkle path hashing.
-5. **Clean Zero-`vzeroupper` C Wrapper:** Compiling `src/shrincs_avx512.c` without AVX-512 flags prevents GCC from emitting spurious `ymm`/`zmm` copies, `vzeroupper` transitions, or dynamic 64-byte stack realignments around our hand-written assembly kernels.
+1. **Zero-Spill 32-ZMM 16-Way SHA-256 (`src/asm/sha256_avx512.S`):** All 8 working state words (`zmm0..7`), all 16 message-schedule words (`zmm8..23`), and scratch (`zmm24..31`) reside in ZMM registers with zero stack spills. Sharing `.Lrounds32_63_avx512` across WOTS and FORS and sharing `.Lshani_1x/2x` helpers keeps the entire hot verifier inside Zen 5's 32 KiB L1i cache.
+2. **Domain-Specific SHA-256 Pruning:** Precomputes the `pk_seed` midstate once per verification, skips rounds `0..3` across WOTS+C, WOTS-TW, FORS `F`/`H`, and all 9 XMSS Merkle levels, prunes `W[10..14]=0` in `F` and `W14=0` in `H`, and folds `s0(816)` and `s0(944)` into compile-time constants.
+3. **Fused VBMI2 Bucket Sort + Zero-STLF WOTS-LPT + `T||WOTS` Overlap:** Replaces the branchy scalar bucket sort with a 15-step branchless AVX-512VBMI2 `vpcmpeqb` + `vpcompressb` sequence inside `sha256_wots_lpt_avx512`, patches refilled lanes into live `zmm0..5` (`vpbroadcastd {%k1}`) and `xmm15` (`vpbroadcastb {%k1}`), and hides the final `<= 7` straggler chains inside the idle 50% SHA-NI pipeline slots of `T_sf`/`T_sl` prefix blocks via `sha256_t_and_wots1_2x_shani`.
+4. **Algebraic-Split `sha256msg2` (`src/asm/sha256_shani.S`):** On Zen 5, `sha256msg2` has 6-cycle latency (1.5x `sha256rnds2`), making the standard `palignr -> paddd -> sha256msg2` chain slower than the round chain on message-dependent blocks (FXMSS, XMSS, prologues). Exploiting the exact linearity `((x3 + y0) + s1(res1)) == ((x3 + s1(res1)) + y0) mod 2^32`, we add `psrldq $4, m_prev` off the critical path, fire `sha256msg2` immediately on `m_cur`, and defer `pslldq $12, m_cur` lane-3 addition after `sha256msg2` — saving **~2.24 ns/block (-9%)**, **-543 ns on `sf_uxmss_q255`**, and pushing `sl_fallback_AVG(4)` past **80,000 sig/s**.
+5. **Super-Pipelined SHA-NI Prologues & Merkle Paths:** Overlaps `pk_seed` midstate with `H_msg` block 0, overlaps `outer block 0` rounds `0..7` (`R || pk_seed`) inside `inner`'s final block, overlaps next-level FXMSS/XMSS rounds `0..3` inside rounds `48..51`, and traverses Merkle paths branchlessly with `pblendvb` directly from `(st0, st1)`.
+6. **Clean Zero-`vzeroupper` C Wrapper:** Compiling `src/shrincs_avx512.c` without AVX-512 flags and outlining cold `>512B` paths prevents GCC from emitting spurious `ymm`/`zmm` copies or `vzeroupper` transitions around hand-written assembly kernels.
