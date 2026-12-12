@@ -20,6 +20,8 @@ typedef struct {
     uint32_t is_bench;
 } bench_vec_t;
 
+#ifdef __x86_64__
+enum { HAS_TSC = 1 };
 static inline uint64_t rdtscp_begin(void) {
     uint32_t lo, hi;
     __asm__ volatile(
@@ -43,6 +45,11 @@ static inline uint64_t rdtscp_end(void) {
     );
     return ((uint64_t)hi << 32) | lo;
 }
+#else
+enum { HAS_TSC = 0 };
+static inline uint64_t rdtscp_begin(void) { return 0; }
+static inline uint64_t rdtscp_end(void) { return 0; }
+#endif
 
 static inline uint64_t now_ns(void) {
     struct timespec ts;
@@ -91,20 +98,25 @@ static int load_vectors(const char *path, bench_vec_t **out_vecs, uint32_t *out_
     return 1;
 }
 
-static void pin_core(int core) {
+static int pin_core(int core) {
+#ifdef __linux__
+    if (core < 0 || core >= CPU_SETSIZE) return 0;
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(core, &set);
-    sched_setaffinity(0, sizeof(set), &set);
+    return sched_setaffinity(0, sizeof(set), &set) == 0;
+#else
+    (void)core;
+    return 0;
+#endif
 }
 
 static shrincs_backend_t parse_backend(const char *s) {
-    if (strcmp(s, "auto") == 0) return SHRINCS_BACKEND_AUTO;
-    if (strcmp(s, "scalar") == 0) return SHRINCS_BACKEND_SCALAR;
-    if (strcmp(s, "avx2") == 0) return SHRINCS_BACKEND_AVX2;
-    if (strcmp(s, "shani") == 0) return SHRINCS_BACKEND_SHANI;
-    if (strcmp(s, "avx512") == 0 || strcmp(s, "avx512+shani") == 0) return SHRINCS_BACKEND_AVX512_SHANI;
-    return SHRINCS_BACKEND_AUTO;
+    if (strcmp(s, "avx512") == 0) return SHRINCS_BACKEND_AVX512_SHANI;
+    for (int i = 0; i < SHRINCS_BACKEND_COUNT; ++i) {
+        if (strcmp(s, shrincs_backend_name((shrincs_backend_t)i)) == 0) return (shrincs_backend_t)i;
+    }
+    return SHRINCS_BACKEND_COUNT;
 }
 
 int main(int argc, char **argv) {
@@ -116,20 +128,31 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) {
             backend = parse_backend(argv[++i]);
+            if (!shrincs_backend_supported(backend)) {
+                fprintf(stderr, "Unknown or unsupported backend '%s'\n", argv[i]);
+                return 1;
+            }
         } else if (strcmp(argv[i], "--core") == 0 && i + 1 < argc) {
             core = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--samples") == 0 && i + 1 < argc) {
             samples = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--vectors") == 0 && i + 1 < argc) {
             vec_path = argv[++i];
+        } else {
+            fprintf(stderr, "Unknown option or missing value for '%s'\n", argv[i]);
+            return 1;
         }
     }
 
-    pin_core(core);
+    if (samples <= 0) {
+        fprintf(stderr, "Samples must be positive\n");
+        return 1;
+    }
+    int pinned = pin_core(core);
 
     bench_vec_t *vecs = NULL;
     uint32_t count = 0;
-    if (!load_vectors(vec_path, &vecs, &count)) return 1;
+    if (!load_vectors(vec_path, &vecs, &count) || count == 0) return 1;
 
     /* Warm up CPU boost & I-cache using real verification for ~160ms */
     {
@@ -148,17 +171,21 @@ int main(int argc, char **argv) {
 
     shrincs_backend_t eff = (backend == SHRINCS_BACKEND_AUTO) ? shrincs_active_backend() : backend;
     printf("SHRINCS Single-Signature Verification Benchmark\n");
-    printf("Backend: %s | Pinned Core: %d | Samples: %d\n", shrincs_backend_name(eff), core, samples);
+    printf("Backend: %s | Samples: %d | ", shrincs_backend_name(eff), samples);
+    if (pinned) printf("Pinned Core: %d\n", core);
+    else printf("Unpinned\n");
     printf("---------------------------------------------------------------------------------------------\n");
-    printf("%-24s %6s | %10s %10s %10s | %10s %10s | %8s\n",
-           "Vector", "SigB", "Med (ns)", "p10 (ns)", "p90 (ns)", "Med (tsc)", "p10 (tsc)", "verify/s");
+    printf("%-24s %6s | %10s %10s %10s |", "Vector", "SigB", "Med (ns)", "p10 (ns)", "p90 (ns)");
+    if (HAS_TSC) printf(" %10s %10s |", "Med (tsc)", "p10 (tsc)");
+    printf(" %8s\n", "verify/s");
     printf("---------------------------------------------------------------------------------------------\n");
 
     uint64_t *ns_arr = malloc((size_t)samples * sizeof(uint64_t));
-    uint64_t *cy_arr = malloc((size_t)samples * sizeof(uint64_t));
+    uint64_t *cy_arr = HAS_TSC ? malloc((size_t)samples * sizeof(uint64_t)) : NULL;
 
-    double sl_med_ns_sum = 0.0;
+    if (!ns_arr || (HAS_TSC && !cy_arr)) return 1;
     double sl_med_cy_sum = 0.0;
+    double sl_med_ns_sum = 0.0;
     int sl_count = 0;
 
     for (uint32_t i = 0; i < count; ++i) {
@@ -201,27 +228,25 @@ int main(int argc, char **argv) {
             }
             sink ^= acc;
             ns_arr[s] = (t1 - t0) / (uint64_t)inner;
-            cy_arr[s] = (c1 - c0) / (uint64_t)inner;
+            if (HAS_TSC) cy_arr[s] = (c1 - c0) / (uint64_t)inner;
         }
 
         qsort(ns_arr, (size_t)samples, sizeof(uint64_t), cmp_u64);
-        qsort(cy_arr, (size_t)samples, sizeof(uint64_t), cmp_u64);
+        if (HAS_TSC) qsort(cy_arr, (size_t)samples, sizeof(uint64_t), cmp_u64);
 
         uint64_t ns_med = ns_arr[samples / 2];
         uint64_t ns_p10 = ns_arr[samples / 10];
         uint64_t ns_p90 = ns_arr[(samples * 9) / 10];
-        uint64_t cy_med = cy_arr[samples / 2];
-        uint64_t cy_p10 = cy_arr[samples / 10];
         double vps = (ns_med > 0) ? (1e9 / (double)ns_med) : 0.0;
 
-        printf("%-24s %6u | %10lu %10lu %10lu | %10lu %10lu | %8.0f\n",
-               v->name, v->sig_len,
-               (unsigned long)ns_med, (unsigned long)ns_p10, (unsigned long)ns_p90,
-               (unsigned long)cy_med, (unsigned long)cy_p10, vps);
+        printf("%-24s %6u | %10lu %10lu %10lu |", v->name, v->sig_len,
+               (unsigned long)ns_med, (unsigned long)ns_p10, (unsigned long)ns_p90);
+        if (HAS_TSC) printf(" %10lu %10lu |", (unsigned long)cy_arr[samples / 2], (unsigned long)cy_arr[samples / 10]);
+        printf(" %8.0f\n", vps);
 
         if (strncmp(v->name, "sl_fallback_", 12) == 0) {
             sl_med_ns_sum += (double)ns_med;
-            sl_med_cy_sum += (double)cy_med;
+            if (HAS_TSC) sl_med_cy_sum += (double)cy_arr[samples / 2];
             sl_count++;
         }
         (void)sink;
@@ -231,8 +256,9 @@ int main(int argc, char **argv) {
         double avg_ns = sl_med_ns_sum / sl_count;
         double avg_cy = sl_med_cy_sum / sl_count;
         printf("---------------------------------------------------------------------------------------------\n");
-        printf("%-24s %6u | %10.0f %10s %10s | %10.0f %10s | %8.0f\n",
-               "sl_fallback_AVG(4)", 5777u, avg_ns, "-", "-", avg_cy, "-", 1e9 / avg_ns);
+        printf("%-24s %6u | %10.0f %10s %10s |", "sl_fallback_AVG(4)", 5777u, avg_ns, "-", "-");
+        if (HAS_TSC) printf(" %10.0f %10s |", avg_cy, "-");
+        printf(" %8.0f\n", 1e9 / avg_ns);
     }
 
     free(ns_arr);

@@ -4,10 +4,14 @@ EXTRA_CFLAGS ?=
 CFLAGS := -O3 -Wall -Wextra -Werror -std=c11 -Iinclude -Isrc -fomit-frame-pointer $(EXTRA_CFLAGS)
 ASFLAGS := -Isrc
 
-SRCS_C := src/shrincs_dispatch.c src/shrincs_scalar.c src/shrincs_avx2.c src/shrincs_shani.c src/shrincs_avx512.c
-SRCS_S := src/asm/sha256_avx2.S src/asm/sha256_shani.S src/asm/sha256_avx512.S
-
-OBJS := $(SRCS_C:.c=.o) $(SRCS_S:.S=.o)
+TARGET := $(firstword $(subst -, ,$(shell $(CC) -dumpmachine)))
+OBJS := src/shrincs_dispatch.o src/shrincs_scalar.o
+ifneq ($(filter arm64 aarch64,$(TARGET)),)
+OBJS += src/shrincs_arm_sha256.o
+else ifeq ($(TARGET),x86_64)
+OBJS += src/shrincs_avx2.o src/shrincs_shani.o src/shrincs_avx512.o \
+        src/asm/sha256_avx2.o src/asm/sha256_shani.o src/asm/sha256_avx512.o
+endif
 
 # -mtune=znver5 needs GCC 14 / Clang 19; older compilers build without it.
 TUNE_AVX512 := $(shell $(CC) -mtune=znver5 -E -x c /dev/null >/dev/null 2>&1 && echo -mtune=znver5)
@@ -21,13 +25,19 @@ build:
 
 build/libshrincs_verify.a: $(OBJS) | build
 	rm -f $@
-	ar rcs $@ $(OBJS)
+	$(AR) rcs $@ $(OBJS)
 
 build/test_verify: tests/test_verify.c build/libshrincs_verify.a | build
 	$(CC) $(CFLAGS) $< build/libshrincs_verify.a -o $@
 
 build/bench_verify: tests/bench_verify.c build/libshrincs_verify.a | build
 	$(CC) $(CFLAGS) $< build/libshrincs_verify.a -o $@
+
+src/shrincs_scalar.o: src/shrincs_generic.c include/shrincs_verify.h src/shrincs_internal.h
+	$(CC) $(CFLAGS) -c $< -o $@
+
+src/shrincs_arm_sha256.o: src/shrincs_generic.c src/sha256_arm.h include/shrincs_verify.h src/shrincs_internal.h
+	$(CC) $(CFLAGS) -march=armv8-a+sha2 -DSHRINCS_ARM_SHA256 -c $< -o $@
 
 src/shrincs_avx2.o: src/shrincs_avx2.c include/shrincs_verify.h src/shrincs_internal.h
 	$(CC) $(CFLAGS) -mavx2 -mbmi -mbmi2 -c $< -o $@

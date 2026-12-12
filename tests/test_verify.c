@@ -193,30 +193,48 @@ int main(int argc, char **argv) {
     const char *vec_path = (argc > 1) ? argv[1] : "tests/vectors.bin";
     test_vec_t *vecs = NULL;
     uint32_t count = 0;
-    if (!load_vectors(vec_path, &vecs, &count)) {
+    if (!load_vectors(vec_path, &vecs, &count) || count == 0) {
         return 1;
     }
 
+    shrincs_backend_t active = shrincs_active_backend();
     printf("Loaded %u test vectors from %s (auto backend: %s)\n",
-           count, vec_path, shrincs_backend_name(shrincs_active_backend()));
+           count, vec_path, shrincs_backend_name(active));
+
+    if (argc > 2 && strcmp(argv[2], shrincs_backend_name(active)) != 0) {
+        fprintf(stderr, "Expected auto to select %s, got %s\n", argv[2], shrincs_backend_name(active));
+        return 1;
+    }
+    if (active == SHRINCS_BACKEND_AUTO || !shrincs_backend_supported(active) ||
+        !shrincs_backend_supported(SHRINCS_BACKEND_SCALAR) ||
+        !shrincs_backend_supported(SHRINCS_BACKEND_AUTO)) {
+        fprintf(stderr, "Inconsistent backend support\n");
+        return 1;
+    }
 
     int total_fails = 0;
-    shrincs_backend_t backends[] = {
-        SHRINCS_BACKEND_SCALAR,
-        SHRINCS_BACKEND_AVX2,
-        SHRINCS_BACKEND_SHANI,
-        SHRINCS_BACKEND_AVX512_SHANI,
-        SHRINCS_BACKEND_AUTO
-    };
-    for (size_t i = 0; i < sizeof(backends)/sizeof(backends[0]); ++i) {
-        if (!shrincs_backend_supported(backends[i])) {
-            printf("  %-14s : skipped (unsupported on this CPU)\n", shrincs_backend_name(backends[i]));
+    for (int i = 0; i < SHRINCS_BACKEND_COUNT; ++i) {
+        shrincs_backend_t backend = (shrincs_backend_t)i;
+        if (!shrincs_backend_supported(backend)) {
+            const test_vec_t *v = &vecs[0];
+            if (shrincs_verify_with_backend(backend, v->msg, v->msg_len, v->sig, v->sig_len,
+                                            v->ctx, v->ctx_len, v->pk, v->pk_len) != -1) {
+                fprintf(stderr, "Unsupported backend %s did not return -1\n", shrincs_backend_name(backend));
+                total_fails++;
+            }
+            printf("  %-14s : skipped (unsupported on this CPU)\n", shrincs_backend_name(backend));
             continue;
         }
-        total_fails += run_backend_tests(backends[i], vecs, count);
+        total_fails += run_backend_tests(backend, vecs, count);
     }
 
     for (uint32_t i = 0; i < count; ++i) {
+        const test_vec_t *v = &vecs[i];
+        if (shrincs_verify(v->msg, v->msg_len, v->sig, v->sig_len,
+                           v->ctx, v->ctx_len, v->pk, v->pk_len) != 1) {
+            fprintf(stderr, "shrincs_verify failed for '%s'\n", v->name);
+            total_fails++;
+        }
         free(vecs[i].name); free(vecs[i].msg); free(vecs[i].ctx);
         free(vecs[i].sig); free(vecs[i].pk);
     }

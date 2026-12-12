@@ -1,14 +1,14 @@
 # shrincs-x86
 
-High-speed native x86-64 signature verifier for [SHRINCS](https://github.com/SHRINCS/shrincs-bip) (draft BIP PR #2407) with a zero-dependency C11 interface and runtime CPUID dispatch.
+High-speed native x86-64 and ARM64 signature verifier for [SHRINCS](https://github.com/SHRINCS/shrincs-bip) (draft BIP PR #2407) with a zero-dependency C11 interface and runtime CPU dispatch.
 
 Verifies a first stateful SHRINCS signature (548 B) in **1.80 us** (**~555k sig/s**) and a stateless fallback signature (5,777 B) in **12.44 us** (**~80.4k sig/s**) on a single quiet Zen 5 core with AVX-512 and SHA-NI (`make bench`, same signature repeated). On the same quiet core, `libsecp256k1` BIP-340 Schnorr takes **21.8 us** (45.9k sig/s) and `jonasnick/shrincs-bench` takes **8.12 us** stateful / **52.63 us** stateless (~4.5x / ~4.2x slower).
 
-The advantage over Schnorr depends on the backend and the signature type; without AVX-512, stateless verification is slower than Schnorr. See the tables below.
+On an Apple M4, the ARM64 SHA-256 backend verifies a repeated first stateful signature in **3.75 µs** and a repeated stateless fallback in **24.45 µs**. These measurements use warm caches. See [ARM64 benchmarks](BENCHMARKS.md#arm64-on-apple-m4) for the method and a same-machine Schnorr comparison.
 
 > Experimental research code targeting the `SHRINCS/shrincs-bip` draft specification. Unaudited; do not use in production.
 
-## Benchmarks
+## x86-64 benchmarks
 
 AMD Ryzen 9 9950X3D2 (Zen 5), GCC 14.2.0, pinned to Core 2, wall-clock ns via `CLOCK_MONOTONIC_RAW`. All figures below were taken in a single quiet pass (`< 3.5%` host CPU busy); see [BENCHMARKS.md](BENCHMARKS.md) for method, distinct-signature caveats, and optimization history.
 
@@ -47,6 +47,12 @@ Things to keep in mind:
 
 ## Architecture
 
+On ARM64, the build compiles [the shared C verifier](src/shrincs_generic.c) once with scalar SHA-256 and once with [Arm SHA-256 intrinsics](src/sha256_arm.h). Only the latter object needs the SHA-2 extension. Processing WOTS chains and FORS trees one level at a time lets the CPU overlap independent hashes.
+
+On Linux, `auto` checks `HWCAP_SHA2`. On Apple Silicon it checks `hw.optional.arm.FEAT_SHA256`. If the OS cannot confirm support, `auto` uses `scalar`. Requesting an unavailable backend explicitly returns `-1` from `shrincs_verify_with_backend()`.
+
+### x86-64
+
 - **Zero-spill 32-ZMM 16-way SHA-256 (`src/asm/sha256_avx512.S`):** All 8 state words and 16 message-schedule words stay register-resident, sharing `.Lrounds32_63_avx512` across WOTS and FORS to fit the entire hot verifier inside Zen 5's 32 KiB L1i cache.
 - **Fused VBMI2 bucket sort + zero-STLF WOTS-LPT + `T||WOTS` SHA-NI overlap:** Sorts 32 (WOTS+C) or 35 (WOTS-TW) chains branchlessly via `vpcmpeqb` + `vpcompressb`, schedules 16 AVX-512 lanes with live masked broadcasts (`vpbroadcastd {%k1}`), and hides the final `<= 7` straggler chains inside the idle 50% SHA-NI pipeline slots of `T_sf`/`T_sl` prefix blocks (`sha256_t_and_wots1_2x_shani`).
 - **Algebraic-split `sha256msg2` SHA-NI pipeline (`src/asm/sha256_shani.S`):** Exploits the exact linearity of `sha256msg2` in lane 3 (`((x3 + y0) + s1(res1)) == ((x3 + s1(res1)) + y0) mod 2^32`) to move `psrldq $4` off the critical path and defer lane-3 addition after `sha256msg2`, cutting single-stream chained SHA-NI latency by ~2.2 ns/block (-9%) on Zen 5.
@@ -56,13 +62,23 @@ Things to keep in mind:
 
 ## Build, Test & Benchmark
 
+Build on Linux x86-64, Linux ARM64 or Apple Silicon macOS. The Makefile selects objects from the compiler target. Use a clean build when switching targets.
+
 ```sh
 make all
-make test    # 591 checks per backend: scalar, avx2, shani, avx512+shani, and auto
-make bench   # pinned-core latency & throughput benchmark (same signature repeated)
+make test    # 591 checks per supported backend, including auto
+make bench   # latency and throughput with repeated signatures
 ```
 
-Select a specific backend or core:
+On ARM64, check that automatic dispatch selected hardware SHA-256 and compare it with scalar C. On a CPU without SHA-256, use `scalar` as the expected backend.
+
+```sh
+./build/test_verify tests/vectors.bin arm-sha256
+./build/bench_verify --backend arm-sha256 --samples 200
+./build/bench_verify --backend scalar --samples 200
+```
+
+Linux tries to pin the benchmark to core 2 by default. The benchmark reports `Unpinned` on macOS or if affinity fails. Only x86-64 reports timestamp counter values. To select an x86-64 backend and core on Linux, run
 
 ```sh
 ./build/bench_verify --backend avx512 --core 2 --samples 200
@@ -71,7 +87,7 @@ Select a specific backend or core:
 
 Test vectors (`tests/vectors.bin`) cover all 6 official `SHRINCS/shrincs-bip` vectors (fingerprint `d63891b6...`), edge cases (empty message, 255 B context, 4 KiB message, balanced trees, depth 255), and 570 negative tamper, truncation, oversize, and bounds tests. `make vectors` regenerates them from the reference implementation, which must first be cloned into `ref/shrincs-bip` and have its official vectors generated (`make vectors` in that directory).
 
-The test binary only exercises the backends the host CPU supports. To cover the others, run it under `qemu-user`; the non-AVX-512 paths pass under `-cpu Haswell` (`avx2`), `-cpu Denverton` (`shani` without AVX or BMI2) and `-cpu EPYC-Rome` (`shani`):
+The test binary checks that unsupported backends return `-1`. For additional x86-64 coverage under `qemu-user`, the non-AVX-512 paths pass under `-cpu Haswell` (`avx2`), `-cpu Denverton` (`shani` without AVX or BMI2) and `-cpu EPYC-Rome` (`shani`):
 
 ```sh
 qemu-x86_64 -cpu Haswell ./build/test_verify tests/vectors.bin

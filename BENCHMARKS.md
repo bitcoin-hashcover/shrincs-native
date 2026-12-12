@@ -1,4 +1,25 @@
-# SHRINCS x86-64 Verification Benchmarks & Optimization Log
+# SHRINCS Verification Benchmarks & Optimization Log
+
+## ARM64 on Apple M4
+
+Apple Clang 21.0.0, `-O3`, one unpinned macOS thread, 200 samples per vector using `CLOCK_MONOTONIC_RAW`. Each sample repeats one signature. Times are medians in nanoseconds per verification. The fallback column averages the four fallback medians.
+
+| Backend | First stateful (548 B) | 256th stateful (4,619 B) | Stateless (5,777 B) |
+|---|---:|---:|---:|
+| `scalar` | 35,458 | 70,729 | 243,250 |
+| `arm-sha256` | 3,745 | 9,848 | 24,450 |
+
+```sh
+make all
+./build/bench_verify --backend scalar --samples 200
+./build/bench_verify --backend arm-sha256 --samples 200
+```
+
+A separate local harness interleaved the same SHRINCS vectors with BIP-340 Schnorr verification on the same 32-byte messages. It used `libsecp256k1` at `813a75e`, compiled with Apple Clang at `-O3`, with public keys parsed before timing. Each vector had 100 warm-up rounds and 301 timed rounds with rotating backend order. The first stateful vector took 3.75 µs against 11.24 µs for Schnorr. Across four fallback vectors the averages were 24.19 µs and 11.07 µs respectively.
+
+These repeated-input measurements favor warm caches and predictable branches. The comparison harness is separate from `make bench`. The Zen 5 comparison below uses distinct signatures and a pinned core, so its numbers do not establish a speed ratio between CPUs.
+
+## x86-64 on AMD Zen 5
 
 **Target Hardware:** AMD Ryzen 9 9950X3D2 (Zen 5, 16C/32T, 192 MiB L3, SHA-NI + AVX-512F/DQ/BW/VL/VBMI2 + AVX2 + BMI2)  
 **Compiler:** GCC 14.2.0 (`-O3 -Wall -Wextra -Werror -std=c11`)  

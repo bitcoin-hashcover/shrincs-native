@@ -59,6 +59,13 @@ int shrincs_verify_scalar(
     const uint8_t *pubkey, size_t pubkey_len
 );
 
+int shrincs_verify_arm_sha256(
+    const uint8_t *message, size_t message_len,
+    const uint8_t *signature, size_t signature_len,
+    const uint8_t *ctx, size_t ctx_len,
+    const uint8_t *pubkey, size_t pubkey_len
+);
+
 int shrincs_verify_avx2(
     const uint8_t *message, size_t message_len,
     const uint8_t *signature, size_t signature_len,
