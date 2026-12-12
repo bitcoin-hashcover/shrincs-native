@@ -3,41 +3,68 @@
 **Target Hardware:** AMD Ryzen 9 9950X3D2 (Zen 5, 16C/32T, 192 MiB L3, SHA-NI + AVX-512F/DQ/BW/VL/VBMI2 + AVX2 + BMI2)  
 **Compiler:** GCC 14.2.0 (`-O3 -Wall -Wextra -Werror -std=c11`)  
 **Spec Target:** [`SHRINCS/shrincs-bip`](https://github.com/SHRINCS/shrincs-bip) (`main`, draft BIP PR #2407; official vector fingerprint `d63891b6bbc7076b8e7b2b7e8c8e6a8ed346d45f1b2f77c2d37f49a9e21c364a`)  
-**Measurement:** Single physical core pinned (`sched_setaffinity`, Core 2, CPPC preferred core `pref=236`), 160 ms real-verify boost warmup, 200 samples, median wall-clock nanoseconds (`CLOCK_MONOTONIC_RAW`) & `rdtscp`.
+**Measurement:** One core pinned with `sched_setaffinity` (Core 2, CPPC preferred core), wall-clock nanoseconds via `CLOCK_MONOTONIC_RAW`. Re-measured 2026-12-12 after the review that fixed the `avx2` and `shani` portability bugs.
 
 ---
 
-## Final Multi-Backend Results (Pinned Core 2, Single-Signature Verification)
+## Method and Caveats
 
-All 4 runtime-CPUID-dispatched backends pass **591/591** correctness checks (21 positive vectors including all 6 official BIP vectors + edge cases, plus 570 negative tamper/truncation/bounds tests).
+- **Shared host.** The benchmark machine runs other workloads, and Core 2's SMT sibling is often busy. Contention slows `libsecp256k1` far more than the AVX-512 path (about 1.6x against about 1.15x), so benchmarks run at different moments give inflated ratios. Earlier versions of this file reported 18x and 2.6x over Schnorr for exactly that reason. The Schnorr comparison below was taken in one process with fine-grained interleaving, and every other figure was accepted only when a Schnorr timing taken immediately before and after showed the core was quiet.
+- **Distinct signatures.** `make bench` verifies one signature back to back. With 1,024 distinct stateful and 96 distinct stateless signatures the `avx512+shani` path is up to about 10% slower. Comparisons against Schnorr and other verifiers use distinct signatures; the per-backend table uses `make bench` and says so.
+- **Best-case stateful.** Stateful figures are for the first signature of a key (548 B) unless a column says otherwise.
+- **Frequency.** The CPU was not at its single-core boost ceiling during these runs, so absolute times on an idle machine should be somewhat lower. Ratios are the more portable figures.
+- **Not in the repo.** The Schnorr comparison harness (links `libsecp256k1`, needs about 1,100 reference-signed vectors) is not checked in, so `make bench` does not reproduce the comparison tables.
+
+---
+
+## Against BIP-340 Schnorr (Core 2, Quiet Sibling, Distinct Signatures)
+
+`libsecp256k1` at commit `813a75e`, official CMake Release build (`USE_ASM_X86_64=1`, `ECMULT_WINDOW_SIZE=15`). Its own `bench schnorrsig_verify` reports 20.4-21.3 us on the quiet core.
+
+| Verifier | Stateful first sig (548 B), p5 / median | vs Schnorr | Stateless (5,777 B), p5 / median | vs Schnorr |
+|---|---:|---:|---:|---:|
+| `schnorrsig_verify`, keys pre-parsed | 19,174 / 19,573 ns | 1.0x | -- | -- |
+| `xonly_pubkey_parse` + `schnorrsig_verify` | 20,539 / 20,753 ns | -- | -- | -- |
+| `avx512+shani` | **2,128 / 2,146 ns** | **9.1x** | **13,484 / 13,911 ns** | **1.41x** |
+| `avx512+shani`, same signature repeated | 1,966 / 2,011 ns | 9.7x | -- | -- |
+| `shani` | 4,725 / 4,756 ns | 4.1x | 28,679 / 29,804 ns | 0.66x |
+| `avx2` | 8,767 / 8,839 ns | 2.2x | 55,580 / 57,260 ns | 0.34x |
+| `scalar` | 41,316 / 41,531 ns | 0.47x | 244,374 / 257,804 ns | 0.08x |
+
+A second quiet core (Core 13) gave 9.4x and 1.44x. With the sibling busy, the same harness measured Schnorr at 30-33 us, `avx512+shani` at 2.4-2.6 us stateful and 15.4-17.1 us stateless, i.e. 12.5-13.6x and 1.9-2.1x. Those contended ratios are an artefact of the host, not a property of the code.
+
+---
+
+## Per-Backend Results (`make bench`, Same Signature Repeated, Quiet Core 2)
+
+All four backends pass **591/591** correctness checks (21 positive vectors including all 6 official BIP vectors and edge cases, plus 570 negative tamper/truncation/bounds tests). The `avx2` and `shani` backends additionally pass under `qemu-x86_64 -cpu Haswell`, `-cpu Denverton` and `-cpu EPYC-Rome`.
 
 | Backend | `sf_uxmss_q0` (548 B) | `sf_uxmss_q10` (709 B) | `sf_bxmss_d5` (612 B) | `sf_uxmss_q100` (2,155 B) | `sf_uxmss_q255` (4,619 B) | `sl_fallback_AVG(4)` (5,777 B) |
 |---|---:|---:|---:|---:|---:|---:|
-| **`scalar`** (portable C11) | 39,100 ns (25.6k/s) | 40,623 ns (24.6k/s) | 39,723 ns (25.2k/s) | 54,260 ns (18.4k/s) | 77,469 ns (12.9k/s) | 255,497 ns (3.9k/s) |
-| **`avx2`** (8-way x86-64 ASM) | 8,109 ns (123.3k/s) | 9,538 ns (104.8k/s) | 8,655 ns (115.5k/s) | 22,318 ns (44.8k/s) | 44,199 ns (22.6k/s) | 54,842 ns (18.2k/s) |
-| **`shani`** (2-way SHA-NI ASM) | 4,419 ns (226.3k/s) | 4,800 ns (208.3k/s) | 4,562 ns (219.2k/s) | 7,106 ns (140.7k/s) | 11,189 ns (89.4k/s) | 29,351 ns (34.1k/s) |
-| **`avx512+shani`** (16-way + SHA-NI ASM) | **1,856 ns** (**538.8k/s**) | **2,144 ns** (**466.4k/s**) | **2,091 ns** (**478.2k/s**) | **4,502 ns** (**222.1k/s**) | **8,661 ns** (**115.5k/s**) | **12,866 ns** (**77.7k/s**) |
-
-*(Peak single-run medians on Core 2 reached `1,841 ns` / `543.2k verify/s` on `sf_uxmss_q0_548B` and `12,848 ns` / `77.8k verify/s` on `sl_fallback_AVG(4)`.)*
+| **`scalar`** (portable C11) | 41,343 ns (24.2k/s) | 42,963 ns (23.3k/s) | 41,996 ns (23.8k/s) | 57,629 ns (17.4k/s) | 82,100 ns (12.2k/s) | 269,919 ns (3.7k/s) |
+| **`avx2`** (8-way x86-64 ASM) | 8,560 ns (116.8k/s) | 10,087 ns (99.1k/s) | 9,143 ns (109.4k/s) | 23,616 ns (42.3k/s) | 46,753 ns (21.4k/s) | 58,058 ns (17.2k/s) |
+| **`shani`** (2-way SHA-NI ASM) | 4,675 ns (213.9k/s) | 5,081 ns (196.8k/s) | 4,827 ns (207.2k/s) | 7,524 ns (132.9k/s) | 11,848 ns (84.4k/s) | 31,024 ns (32.2k/s) |
+| **`avx512+shani`** (16-way + SHA-NI ASM) | **1,956 ns** (**511.2k/s**) | **2,263 ns** (**441.9k/s**) | **2,208 ns** (**452.9k/s**) | **4,751 ns** (**210.5k/s**) | **9,143 ns** (**109.4k/s**) | **13,639 ns** (**73.3k/s**) |
 
 ---
 
-## Comparison Against Published & Live-Measured Baselines
+## Other SHRINCS Implementations (Core 2, Quiet Sibling)
 
-| Implementation | Stateful `q=0` (548 B) | Stateless Fallback (5,777 B) | Speedup (Stateful / Stateless) |
-|---|---:|---:|---:|
-| `AppliedPQC/shrincs-rs` (Rust, portable SHA-256, published) | ~163,000–180,000 ns | ~1,100,000–1,164,000 ns | **~88–97× / ~85–90×** |
-| `SHRINCS/libshrincs` (WOTS+C leaf only, live Core 2 `-O3 -march=native`) | 105,807 ns | N/A | **57.0×** |
-| `21Fruits/shrincs-c` (portable C, live Core 2 `-O3 -march=native`) | 53,012 ns | 329,011 ns | **28.6× / 25.6×** |
-| `shrincs-x86` (`scalar`, portable C11 `-O3`, live Core 2) | 39,100 ns | 255,497 ns | **21.1× / 19.9×** |
-| `bitcoin-core/secp256k1` BIP-340 Schnorr (live Core 2, `USE_ASM_X86_64=1`) | 33,800–34,400 ns | — | **18.2–18.5× / 2.6–2.7×** |
-| `jonasnick/shrincs-bench` (1-way Bitcoin Core SHA-NI, live Core 2) | 13,270 ns | 82,950 ns | **7.2× / 6.4×** |
-| `jonasnick/shrincs-bench` (8-lane SIMD + Bitcoin Core SHA-NI, live Core 2) | 9,750 ns | 66,040 ns | **5.3× / 5.1×** |
-| **This repo (`avx512+shani`, live Core 2)** | **1,856 ns (1.86 µs)** | **12,866 ns (12.87 µs)** | **~93–95% of Zen 5 silicon floor** |
+| Implementation | Stateful first sig (548 B) | Stateless (5,777 B) | `avx512+shani` speedup | Notes |
+|---|---:|---:|---:|---|
+| `jonasnick/shrincs-bench` (8-lane + Bitcoin Core SHA-NI) | 8,510 ns | 54,780 ns | **4.0x / 3.9x** | its own 64 distinct signatures per set; in-process BIP-340 read 21.3 / 20.8 us |
+| `jonasnick/shrincs-bench` (1-way Bitcoin Core SHA-NI) | 11,500 ns | 69,030 ns | 5.3x / 5.0x | as above |
+| `21Fruits/shrincs-c` (portable C, `-O3 -march=native`) | 40,867 ns | 268,056 ns | 19.0x / 19.3x | same signature repeated; equal to our `scalar` within noise |
+| `SHRINCS/libshrincs` (`-O3 -march=native`) | 72,239 ns | N/A | -- | WOTS+C leaf only, so not a comparable full verification |
+| `AppliedPQC/shrincs-rs` (Rust, portable SHA-256) | ~180,000 ns | ~1,100,000 ns | -- | their README, shared 4-vCPU Xeon; different hardware, no ratio given |
+
+`jonasnick/shrincs-bench` is a measurement harness ("nothing here is production code") pinned to an earlier draft revision: the current reference implementation accepts its stateless vectors but rejects its stateful ones. The hashing workload is the same size, so the timing comparison is still meaningful, but it is not the same spec revision.
 
 ---
 
 ## Optimization Iteration Log (`avx512+shani`)
+
+Historical record from the development session: same-signature medians taken at the time of each change, on the shared host and not re-measured. Use the deltas between rows, not the absolute values; the final row does not match the re-measured tables above.
 
 | Iter | Key Change | `sf_uxmss_q0` | `sf_bxmss_d5` | `sf_uxmss_q100` | `sf_uxmss_q255` | `sl_fallback_AVG(4)` | Tests |
 |---|---|---:|---:|---:|---:|---:|---|
@@ -62,7 +89,7 @@ All 4 runtime-CPUID-dispatched backends pass **591/591** correctness checks (21 
 
 ## Key Architectural & Microarchitectural Wins
 
-1. **Zero-Spill 32-ZMM 16-Way SHA-256 (`src/asm/sha256_avx512.S`):** All 8 working state words (`zmm0..7`), all 16 message-schedule words (`zmm8..23`), and scratch (`zmm24..31`) reside in ZMM registers with zero stack spills. Splitting `RND512` to a **3-cycle critical path** on both `e->e` and `a->a` recurrences achieves **`~90.3 ns` per 16 hashes (`5.65 ns/hash`)**, ~95% of Zen 5's 4-wide 512-bit ALU limit.
+1. **Zero-Spill 32-ZMM 16-Way SHA-256 (`src/asm/sha256_avx512.S`):** All 8 working state words (`zmm0..7`), all 16 message-schedule words (`zmm8..23`), and scratch (`zmm24..31`) reside in ZMM registers with zero stack spills. Splitting `RND512` to a **3-cycle critical path** on both `e->e` and `a->a` recurrences runs at roughly 97-101 ns per 16 hashes (about 6 ns/hash) in a standalone microbenchmark on this host.
 2. **Domain-Specific SHA-256 Pruning:** Precomputes the single `pk_seed` midstate once per verification, skips rounds `0..3` across WOTS+C, WOTS-TW, FORS `F`/`H`, and all 9 XMSS Merkle levels, prunes `W[10..14]=0` in `F` and `W14=0` in `H`, and shares `.Lf16_core_regs` for FORS level 0 to stay within the 32 KiB L1i / Op Cache.
 3. **Pure-ASM Zero-STLF WOTS-LPT Hybrid Scheduler:** Runs 16 chains dynamically via Longest-Processing-Time scheduling inside a single uninterrupted AVX-512 call, patching refilled chains directly into live `zmm0..5` (`vpbroadcastd {%k1}`) and `xmm15` (`vpbroadcastb {%k1}`) with zero narrow-store-to-wide-load STLF stalls, then hands off the final `<= 4` straggler chains to 2-way interleaved SHA-NI.
 4. **Fused SHA-NI Pipelines (`src/asm/sha256_shani.S`):** Fuses `pk_seed || H_msg + H_grind` prologues, overlaps `sha256rnds2` round-4 precomputation with GPR message-schedule constant calculation using zero-memory `(w01, w23)` register args, and fuses `T_sf + FXMSS` and `T_sl + XMSS` directly in host-endian XMM registers with branchless `pblendvb` Merkle path hashing.
