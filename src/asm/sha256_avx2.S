@@ -44,7 +44,7 @@
 .macro ROR32_256 src, n, dst, tmp
     vpsrld      $\n, \src, \dst
     vpslld      $(32-\n), \src, \tmp
-    vpord       \tmp, \dst, \dst
+    vpor        \tmp, \dst, \dst
 .endm
 
 /* AVX2 SHA-256 round: w_mem is 32-byte aligned [rsp + off] */

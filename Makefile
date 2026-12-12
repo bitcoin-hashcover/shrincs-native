@@ -28,7 +28,7 @@ src/shrincs_avx2.o: src/shrincs_avx2.c include/shrincs_verify.h src/shrincs_inte
 	$(CC) $(CFLAGS) -mavx2 -mbmi -mbmi2 -c $< -o $@
 
 src/shrincs_shani.o: src/shrincs_shani.c include/shrincs_verify.h src/shrincs_internal.h
-	$(CC) $(CFLAGS) -msha -msse4.2 -mbmi2 -c $< -o $@
+	$(CC) $(CFLAGS) -msha -msse4.2 -c $< -o $@
 
 src/shrincs_avx512.o: src/shrincs_avx512.c include/shrincs_verify.h src/shrincs_internal.h
 	$(CC) $(CFLAGS) -msse4.2 -mbmi -mbmi2 -mpopcnt -mtune=znver5 -c $< -o $@
