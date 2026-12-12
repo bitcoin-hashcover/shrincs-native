@@ -26,11 +26,13 @@ All 4 runtime-CPUID-dispatched backends pass **591/591** correctness checks (21 
 
 | Implementation | Stateful `q=0` (548 B) | Stateless Fallback (5,777 B) | Speedup (Stateful / Stateless) |
 |---|---:|---:|---:|
-| `AppliedPQC/shrincs-rs` (Rust, unaccelerated) | ~163,000–180,000 ns | ~1,100,000–1,164,000 ns | **~88–97× / ~85–90×** |
+| `AppliedPQC/shrincs-rs` (Rust, portable SHA-256, published) | ~163,000–180,000 ns | ~1,100,000–1,164,000 ns | **~88–97× / ~85–90×** |
 | `SHRINCS/libshrincs` (WOTS+C leaf only, live Core 2 `-O3 -march=native`) | 105,807 ns | N/A | **57.0×** |
-| Published SHA-NI SHRINCS benchmarks | ~30,000–46,000 ns | ~165,000–250,000 ns | **~16–25× / ~13–19×** |
-| Portable C11 `-O3` (`scalar`, this repo, live Core 2) | 39,100 ns | 255,497 ns | **21.1× / 19.9×** |
-| `bitcoin-core/secp256k1` BIP-340 Schnorr (live Core 2, `USE_ASM_X86_64=1`) | 35,000 ns *(33.7k min)* | — | **18.9× / 2.7×** |
+| `21Fruits/shrincs-c` (portable C, live Core 2 `-O3 -march=native`) | 53,012 ns | 329,011 ns | **28.6× / 25.6×** |
+| `shrincs-x86` (`scalar`, portable C11 `-O3`, live Core 2) | 39,100 ns | 255,497 ns | **21.1× / 19.9×** |
+| `bitcoin-core/secp256k1` BIP-340 Schnorr (live Core 2, `USE_ASM_X86_64=1`) | 33,800–34,400 ns | — | **18.2–18.5× / 2.6–2.7×** |
+| `jonasnick/shrincs-bench` (1-way Bitcoin Core SHA-NI, live Core 2) | 13,270 ns | 82,950 ns | **7.2× / 6.4×** |
+| `jonasnick/shrincs-bench` (8-lane SIMD + Bitcoin Core SHA-NI, live Core 2) | 9,750 ns | 66,040 ns | **5.3× / 5.1×** |
 | **This repo (`avx512+shani`, live Core 2)** | **1,856 ns (1.86 µs)** | **12,866 ns (12.87 µs)** | **~93–95% of Zen 5 silicon floor** |
 
 ---

@@ -2,7 +2,7 @@
 
 High-speed native x86-64 signature verifier for [SHRINCS](https://github.com/SHRINCS/shrincs-bip) (draft BIP PR #2407) with a zero-dependency C11 interface and runtime CPUID dispatch.
 
-Verifies a single stateful SHRINCS signature (548 B) in **1.86 us** (**538k sig/s**) and a stateless fallback signature (5,777 B) in **12.87 us** (**77.7k sig/s**) on a single Zen 5 core -- **18.9x** and **2.7x** faster in raw signatures/sec than `libsecp256k1` BIP-340 Schnorr on the same core.
+Verifies a single stateful SHRINCS signature (548 B) in **1.86 us** (**538k sig/s**) and a stateless fallback signature (5,777 B) in **12.87 us** (**77.7k sig/s**) on a single Zen 5 core -- **18x** and **2.6x** faster in raw signatures/sec than `libsecp256k1` BIP-340 Schnorr on the same core, and **>5x faster** than the fastest prior SHRINCS verifier (`jonasnick/shrincs-bench`).
 
 > Experimental research code targeting the `SHRINCS/shrincs-bip` draft specification. Unaudited; do not use in production.
 
@@ -21,16 +21,21 @@ Single physical core pinned (`sched_setaffinity`, Core 2, AMD Ryzen 9 9950X3D2, 
 
 ### Comparison Against Other Implementations
 
-Raw per-signature verification time (not per-byte). Rows marked `Core 2` were compiled from source and measured live on the same Ryzen 9 9950X3D2 Core 2.
+Raw per-signature verification time (not per-byte). Every row marked `Core 2` was compiled from source and benchmarked live on the same Ryzen 9 9950X3D2 Core 2.
 
-| Implementation | Scope | Stateful `q=0` (548 B) | Stateless (5,777 B) | Raw sig/s (1 core) | Notes |
+| Implementation | Backend / Scope | Stateful `q=0` (548 B) | Stateless (5,777 B) | Raw sig/s (1 core) | Notes |
 |---|---|---:|---:|---:|---|
-| **`shrincs-x86` (`avx512+shani`)** | Full `shrincs-bip` | **1.86 us** | **12.87 us** | **538.8k / 77.7k** | Core 2 |
-| **`shrincs-x86` (`shani`)** | Full `shrincs-bip` | **4.42 us** | **29.35 us** | **226.3k / 34.1k** | Core 2 (no AVX-512) |
-| **`bitcoin-core/secp256k1`** | BIP-340 `schnorrsig_verify` (64 B) | 35.0 us | -- | 28.6k | Core 2 (`USE_ASM_X86_64=1`, `INT128`) |
-| **Published SHA-NI SHRINCS benches** | Full `shrincs-bip` | ~30-46 us | ~165-250 us | ~22k-33k / ~4k-6k | EPYC / Xeon (community benches) |
-| **`SHRINCS/libshrincs`** | WOTS+C leaf only (Rocq/VST verified C) | 105.8 us | N/A | 9.5k | Core 2 (`-O3 -march=native`) |
-| **`AppliedPQC/shrincs-rs`** | Full `shrincs-bip` (Rust, portable SHA-256) | ~163-180 us | ~1,100-1,164 us | ~5.6k / ~0.9k | Published repo README |
+| **`shrincs-x86` (`avx512+shani`)** | 16-way AVX-512 + SHA-NI ASM | **1.86 us** | **12.87 us** | **538.8k / 77.7k** | Core 2 |
+| **`shrincs-x86` (`shani`)** | 2-way interleaved SHA-NI ASM | **4.42 us** | **29.35 us** | **226.3k / 34.1k** | Core 2 (no AVX-512) |
+| **`shrincs-x86` (`avx2`)** | 8-way AVX2 ASM | **8.11 us** | **54.84 us** | **123.3k / 18.2k** | Core 2 (no SHA-NI) |
+| **[`jonasnick/shrincs-bench`](https://github.com/jonasnick/shrincs-bench)** | 8-lane C++ SIMD + Bitcoin Core SHA-NI | 9.75 us | 66.04 us | 102.6k / 15.1k | Core 2 (`g++ -O2 -march=native`) |
+| **[`jonasnick/shrincs-bench`](https://github.com/jonasnick/shrincs-bench)** | 1-way Bitcoin Core SHA-NI | 13.27 us | 82.95 us | 75.4k / 12.1k | Core 2 (`g++ -O2 -march=native`) |
+| **[`bitcoin-core/secp256k1`](https://github.com/bitcoin-core/secp256k1)** | BIP-340 `schnorrsig_verify` (64 B) | 33.8-34.4 us | -- | 29.1k-29.6k | Core 2 (`USE_ASM_X86_64=1`, `INT128`) |
+| **[`21Fruits/shrincs-c`](https://github.com/21Fruits/shrincs-c)** | Portable C (`-O3 -march=native`) | 53.01 us | 329.01 us | 18.9k / 3.0k | Core 2 |
+| **[`SHRINCS/libshrincs`](https://github.com/SHRINCS/libshrincs)** | Rocq/VST verified C (WOTS+C leaf only) | 105.81 us | N/A | 9.5k | Core 2 (`-O3 -march=native`) |
+| **[`AppliedPQC/shrincs-rs`](https://github.com/AppliedPQC/shrincs-rs)** | Rust (portable SHA-256) | ~163-180 us | ~1,100-1,164 us | ~5.6k / ~0.9k | Published repo README |
+
+Speedup of `shrincs-x86` (`avx512+shani`) vs. the fastest prior verifier ([`jonasnick/shrincs-bench`](https://github.com/jonasnick/shrincs-bench) 8-lane SIMD + SHA-NI): **5.2x faster** stateful, **5.1x faster** stateless.
 
 See [BENCHMARKS.md](BENCHMARKS.md) for the full 12-iteration optimization log.
 
