@@ -30,8 +30,10 @@ src/shrincs_avx2.o: src/shrincs_avx2.c include/shrincs_verify.h src/shrincs_inte
 src/shrincs_shani.o: src/shrincs_shani.c include/shrincs_verify.h src/shrincs_internal.h
 	$(CC) $(CFLAGS) -msha -msse4.2 -c $< -o $@
 
+# -mtune=znver5 needs GCC 14 or clang 19; older compilers reject it, so fall back to the default tuning.
+ZNVER5_TUNE := $(shell $(CC) -mtune=znver5 -x c -c -o /dev/null /dev/null 2>/dev/null && echo -mtune=znver5)
 src/shrincs_avx512.o: src/shrincs_avx512.c include/shrincs_verify.h src/shrincs_internal.h
-	$(CC) $(CFLAGS) -msse4.2 -mbmi -mbmi2 -mpopcnt -mtune=znver5 -c $< -o $@
+	$(CC) $(CFLAGS) -msse4.2 -mbmi -mbmi2 -mpopcnt $(ZNVER5_TUNE) -c $< -o $@
 
 %.o: %.c include/shrincs_verify.h src/shrincs_internal.h
 	$(CC) $(CFLAGS) -c $< -o $@
