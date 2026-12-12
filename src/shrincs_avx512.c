@@ -181,8 +181,15 @@ static inline uint64_t pack_adrs_w23(uint64_t tree_index, uint8_t type, uint32_t
     return ((uint64_t)w3 << 32) | (uint64_t)w2;
 }
 
+/* GCC-only: clang has no optimize attribute and rejects it under -Werror. */
+#if defined(__GNUC__) && !defined(__clang__)
+#define SHRINCS_NO_LOOP_PATTERNS __attribute__((optimize("no-tree-loop-distribute-patterns")))
+#else
+#define SHRINCS_NO_LOOP_PATTERNS
+#endif
+
 /* Pure-ASM WOTS-LPT scheduler + zero-STLF SHA-NI r4 precomp & tail handoff! */
-static __attribute__((noinline, optimize("no-tree-loop-distribute-patterns"))) void avx512_run_wots_chains(
+static __attribute__((noinline)) SHRINCS_NO_LOOP_PATTERNS void avx512_run_wots_chains(
     const uint32_t mid_pair[16],
     uint64_t adrs_w01,
     uint64_t adrs_w23,
