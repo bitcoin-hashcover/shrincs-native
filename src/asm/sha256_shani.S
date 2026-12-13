@@ -445,7 +445,9 @@
 
 .p2align 5
 .Lshani_1x_r4_47:
-    SHANI_1X_ROUNDS_4_TO_47
+    SHANI_1X_ROUNDS_4_TO_7
+.Lshani_1x_r8_47:
+    SHANI_1X_ROUNDS_8_TO_47
     ret
 
 .p2align 5
@@ -1102,55 +1104,70 @@ sha256_fxmss_path_mid_shani:
     /* Pack initial [A,B,C,D] in xmm12 into (st0=xmm1, st1=xmm2) format for .Lfx_pipelined */
     pshufd      $0x1b, %xmm12, %xmm1    /* [D, C, B, A] -> A in lane3, B in lane2 */
     pshufd      $0xb1, %xmm12, %xmm2    /* [B, A, D, C] -> C in lane3, D in lane2 */
+    movdqa      .Lshuf_st0_to_m1(%rip), %xmm11
 
 /* Super-pipelined FXMSS Merkle loop:
  *   - Enters with (xmm1, xmm2) = previous block's (st0+mid, st1+mid) directly!
  *   - (xmm13, xmm14) = current level's (r4_st0, r4_st1), xmm15 = current level's m0!
- *   - Overlaps NEXT level's rounds 0..3 inside rounds 48..51 of current level!
- *   - Uses direct st0/st1 -> MSG1/MSG2 shuffles (skips pshufd+pblendw!) */
+ *   - Direct .Lshuf_h_lo/.Lshuf_h_hi on BE sibling (eliminates pshufb %xmm11!)
+ *   - Disjoint-bit WK_base = st1_m1 + K[4..7] & Early-Round-4-Fire (hides MSG1/MSG2/msg1!)
+ *   - Overlaps NEXT level's rounds 0..3 inside rounds 48..51 of current level! */
 .p2align 4
 .Lfx_pipelined:
-    movdqu      0(%r10), %xmm7          /* load sibling -> host u32 */
+    /* 1. Sibling & swap mask (50+ cycles early!) */
+    movdqu      0(%r10), %xmm4          /* raw BE sibling */
     addq        $16, %r10
-    pshufb      %xmm11, %xmm7
-
     movl        %edx, %eax              /* anc low bit */
     shrq        $1, %rdx                /* rdx = anc_next */
 
-    /* Build node_m1 (xmm5), node_m2 (xmm6) directly from st0=xmm1, st1=xmm2! */
-    movdqa      %xmm1, %xmm5
-    pshufb      .Lshuf_st0_to_m1(%rip), %xmm5
-    movdqa      %xmm2, %xmm3
-    pshufb      .Lshuf_st1_to_m1(%rip), %xmm3
-    por         %xmm3, %xmm5            /* node_m1 */
-    movdqa      %xmm2, %xmm6
-    pshufb      .Lshuf_st1_to_m2l(%rip), %xmm6 /* node_m2 */
+    movdqa      %xmm4, %xmm3
+    pshufb      .Lshuf_h_lo(%rip), %xmm3 /* sib_m1_raw */
+    movdqa      %xmm4, %xmm7
+    pshufb      .Lshuf_h_hi(%rip), %xmm7 /* sib_m2 */
+    movdqa      %xmm3, %xmm4            /* xmm4 = sib_m1_raw (for R_m1) */
+    paddd       16(%r8), %xmm3          /* xmm3 = WK_sib = sib_m1_raw + K[4..7] */
 
-    /* Build sib_m1 (xmm3), sib_m2 (xmm7) */
-    movdqa      %xmm7, %xmm3
-    pshufb      .Lshuf_abcd_to_msg1(%rip), %xmm3
-    pshufb      .Lshuf_abcd_to_msg2(%rip), %xmm7
-
-    /* Branchless swap directly on (m1, m2) pairs! */
     andl        $1, %eax
     negl        %eax
     movd        %eax, %xmm0
-    pshufd      $0x00, %xmm0, %xmm0
-    movdqa      %xmm5, %xmm8
-    pblendvb    %xmm3, %xmm5            /* MSG1 = L_m1 */
-    pblendvb    %xmm8, %xmm3            /* R_m1 */
+    pshufd      $0x00, %xmm0, %xmm0     /* xmm0 = swap mask */
+
+    /* 2. st1 (xmm2) arrives 4 cycles BEFORE st0 (xmm1): finish MSG3, L_m2, WK_base early! */
+    movdqa      %xmm2, %xmm6
+    pshufb      .Lshuf_st1_to_m2l(%rip), %xmm6 /* node_m2 */
+    pshufb      .Lshuf_st1_to_m1(%rip), %xmm2  /* xmm2 = st1_m1 */
+    movdqa      %xmm2, %xmm5
+    paddd       16(%r8), %xmm5          /* xmm5 = WK_base = st1_m1 + K[4..7] */
+
     movdqa      %xmm6, %xmm8
-    pblendvb    %xmm7, %xmm6            /* L_m2 */
-    pblendvb    %xmm8, %xmm7            /* R_m2 */
-    por         %xmm3, %xmm6            /* MSG2 = L_m2 | R_m1 */
-    por         .Lh_pad_msg3(%rip), %xmm7 /* MSG3 = R_m2 | pad */
+    pblendvb    %xmm7, %xmm6            /* xmm6 = L_m2 */
+    pblendvb    %xmm8, %xmm7            /* xmm7 = R_m2 */
+    por         .Lh_pad_msg3(%rip), %xmm7 /* xmm7 = MSG3 (done early!) */
 
-    /* Start directly at round 4 using pre-overlapped (xmm13, xmm14, xmm15)! */
-    movdqa      %xmm13, %xmm1
-    movdqa      %xmm14, %xmm2
-    movdqa      %xmm15, %xmm4
+    /* 3. CRITICAL PATH: st0 (xmm1) -> 3 ALU ops straight into Round 4-5! */
+    pshufb      %xmm11, %xmm1           /* xmm1 = st0_m1 */
+    paddd       %xmm1, %xmm5            /* xmm5 = WK_node = st0_m1 + st1_m1 + K[4..7] */
+    pblendvb    %xmm3, %xmm5            /* xmm5 = WK[4..7] */
 
-    call        .Lshani_1x_r4_47
+    /* Build R_m1 in parallel using the SAME xmm0 mask, then fire Round 4-5 immediately! */
+    movdqa      %xmm1, %xmm8
+    por         %xmm2, %xmm8            /* node_m1_raw */
+    pblendvb    %xmm8, %xmm4            /* xmm4 = R_m1 */
+
+    movdqa      %xmm5, %xmm0            /* xmm0 = WK[4..7] */
+    movdqa      %xmm13, %xmm1           /* st0 = r4_st0 */
+    movdqa      %xmm14, %xmm2           /* st1 = r4_st1 */
+    sha256rnds2 %xmm1, %xmm2            /* ROUNDS 4-5 FIRE IMMEDIATELY! */
+
+    /* Shadow of Rounds 4-7: finish MSG2, MSG1, m0, sha256msg1! */
+    por         %xmm4, %xmm6            /* xmm6 = MSG2 = L_m2 | R_m1 */
+    psubd       16(%r8), %xmm5          /* xmm5 = MSG1 = WK[4..7] - K[4..7] */
+    movdqa      %xmm15, %xmm4           /* xmm4 = m0 */
+    sha256msg1  %xmm5, %xmm4
+    pshufd      $0x0e, %xmm0, %xmm0
+    sha256rnds2 %xmm2, %xmm1            /* ROUNDS 6-7 */
+
+    call        .Lshani_1x_r8_47
 
     decl        %ecx
     jz          .Lfx_last_tail
@@ -1193,7 +1210,7 @@ sha256_fxmss_path_mid_shani:
     pshufd      $0x1b, %xmm1, %xmm12
     pshufd      $0xb1, %xmm2, %xmm2
     pblendw     $0xf0, %xmm2, %xmm12
-    pshufb      %xmm11, %xmm12
+    pshufb      .Lshuf_be32(%rip), %xmm12
     movdqu      %xmm12, 0(%r9)
 .Lfx_ret:
     ret
@@ -1205,8 +1222,11 @@ sha256_fxmss_path_mid_shani:
  *                                const uint8_t *xmss_auth,
  *                                uint8_t node[16])
  *
- * 100% branchless, direct st0/st1 -> MSG1..3 9-level XMSS Merkle path
- * skipping rounds 0..3 on EVERY level!
+ * 100% branchless, zero-memory-critical-path 9-level XMSS Merkle path:
+ *   - Keeps r4_st0/r4_st1/m0/K[4..7]/.Lshuf_st0_to_m1 permanently in XMM!
+ *   - Direct .Lshuf_h_lo/.Lshuf_h_hi on BE sibling!
+ *   - Disjoint-bit WK_base = (adrs_w45 | st1_m1) + K[4..7] -> only 3 ALU ops
+ *     from st0+mid straight into Early-Round-4-Fire, hiding MSG1/MSG2/msg1!
  * ============================================================================ */
 .globl sha256_xmss_path_shani
 .type sha256_xmss_path_shani, @function
@@ -1215,69 +1235,85 @@ sha256_xmss_path_shani:
     leaq        .Lsha256_k(%rip), %r8
     movdqu      0(%rdi), %xmm9          /* mid_st0 */
     movdqu      16(%rdi), %xmm10        /* mid_st1 */
-    movdqa      .Lshuf_be32(%rip), %xmm11
     movdqu      0(%rcx), %xmm12         /* load node -> host u32 [A,B,C,D] */
-    pshufb      %xmm11, %xmm12
+    pshufb      .Lshuf_be32(%rip), %xmm12
     pshufd      $0x1b, %xmm12, %xmm1    /* A in lane3, B in lane2 */
     pshufd      $0xb1, %xmm12, %xmm2    /* C in lane3, D in lane2 */
+    movdqu      32(%rdi), %xmm12        /* r4_st0 */
+    movdqu      48(%rdi), %xmm13        /* r4_st1 */
+    movdqu      64(%rdi), %xmm14        /* m0 = W0..W3 */
 .Lxm_loop_core_st:
-    movdqa      .Lshuf_abcd_to_msg1(%rip), %xmm13
-    movdqa      .Lshuf_abcd_to_msg2(%rip), %xmm14
+    movdqa      .Lshuf_st0_to_m1(%rip), %xmm11
+    movdqa      16(%r8), %xmm15         /* K[4..7] */
 
     movl        $0x00010000, %r9d       /* h << 16 (1..9) */
     movl        $9, %r10d
 
 .p2align 4
 .Lxm_loop:
-    movdqu      0(%rdx), %xmm15         /* load sibling early -> host u32 */
+    /* 1. Sibling, ADRS, and swap mask (50+ cycles early!) */
+    movdqu      0(%rdx), %xmm4          /* raw BE sibling */
     addq        $16, %rdx
-    pshufb      %xmm11, %xmm15
-
     movl        %esi, %eax
     shrl        $1, %esi                /* parent = anc >> 1 */
 
-    /* Build node_m1 (xmm5), node_m2 (xmm6) directly from st0=xmm1, st1=xmm2! */
-    movdqa      %xmm1, %xmm5
-    pshufb      .Lshuf_st0_to_m1(%rip), %xmm5
-    movdqa      %xmm2, %xmm3
-    pshufb      .Lshuf_st1_to_m1(%rip), %xmm3
-    por         %xmm3, %xmm5            /* node_m1 */
-    movdqa      %xmm2, %xmm6
-    pshufb      .Lshuf_st1_to_m2l(%rip), %xmm6 /* node_m2 */
-
-    /* Build sib_m1 (xmm3), sib_m2 (xmm7) */
-    movdqa      %xmm15, %xmm3
-    pshufb      %xmm13, %xmm3
-    movdqa      %xmm15, %xmm7
-    pshufb      %xmm14, %xmm7
-
-    /* Branchless swap directly on (m1, m2) pairs! */
-    andl        $1, %eax
-    negl        %eax
-    movd        %eax, %xmm0
-    pshufd      $0x00, %xmm0, %xmm0
-    movdqa      %xmm5, %xmm8
-    pblendvb    %xmm3, %xmm5            /* L_m1 */
-    pblendvb    %xmm8, %xmm3            /* R_m1 */
-    movdqa      %xmm6, %xmm8
-    pblendvb    %xmm7, %xmm6            /* L_m2 */
-    pblendvb    %xmm8, %xmm7            /* R_m2 */
+    movdqa      %xmm4, %xmm3
+    pshufb      .Lshuf_h_lo(%rip), %xmm3 /* sib_m1_raw */
+    movdqa      %xmm4, %xmm7
+    pshufb      .Lshuf_h_hi(%rip), %xmm7 /* sib_m2 */
 
     /* adrs_w45 = [h<<16, parent<<16, 0, 0] */
     movl        %esi, %r11d
     shll        $16, %r11d
     movd        %r9d, %xmm8
-    pinsrd      $1, %r11d, %xmm8
+    pinsrd      $1, %r11d, %xmm8        /* xmm8 = adrs_w45 */
 
-    por         %xmm8, %xmm5            /* MSG1 */
-    por         %xmm3, %xmm6            /* MSG2 */
-    por         .Lh_pad_msg3(%rip), %xmm7 /* MSG3 */
+    movdqa      %xmm3, %xmm4            /* xmm4 = sib_m1_raw (for R_m1) */
+    por         %xmm8, %xmm3            /* sib_m1 | adrs_w45 */
+    paddd       %xmm15, %xmm3           /* xmm3 = WK_sib = (sib_m1 | adrs_w45) + K[4..7] */
 
-    movdqu      32(%rdi), %xmm1         /* st0 = r4_st0 */
-    movdqu      48(%rdi), %xmm2         /* st1 = r4_st1 */
-    movdqu      64(%rdi), %xmm4         /* m0  = W0..W3 */
+    andl        $1, %eax
+    negl        %eax
+    movd        %eax, %xmm0
+    pshufd      $0x00, %xmm0, %xmm0     /* xmm0 = swap mask */
 
-    call        .Lshani_1x_r4_63
+    /* 2. st1 (xmm2) arrives 4 cycles BEFORE st0 (xmm1): finish MSG3, L_m2, WK_base early! */
+    movdqa      %xmm2, %xmm6
+    pshufb      .Lshuf_st1_to_m2l(%rip), %xmm6 /* node_m2 */
+    pshufb      .Lshuf_st1_to_m1(%rip), %xmm2  /* xmm2 = st1_m1 */
+    movdqa      %xmm2, %xmm5
+    por         %xmm8, %xmm5            /* adrs_w45 | st1_m1 */
+    paddd       %xmm15, %xmm5           /* xmm5 = WK_base = (adrs_w45 | st1_m1) + K[4..7] */
+
+    movdqa      %xmm6, %xmm8
+    pblendvb    %xmm7, %xmm6            /* xmm6 = L_m2 */
+    pblendvb    %xmm8, %xmm7            /* xmm7 = R_m2 */
+    por         .Lh_pad_msg3(%rip), %xmm7 /* xmm7 = MSG3 (done early!) */
+
+    /* 3. CRITICAL PATH: st0 (xmm1) -> 3 ALU ops straight into Round 4-5! */
+    pshufb      %xmm11, %xmm1           /* xmm1 = st0_m1 */
+    paddd       %xmm1, %xmm5            /* xmm5 = WK_node = st0_m1 + WK_base */
+    pblendvb    %xmm3, %xmm5            /* xmm5 = WK[4..7] */
+
+    /* Build R_m1 in parallel using the SAME xmm0 mask, then fire Round 4-5 immediately! */
+    movdqa      %xmm1, %xmm8
+    por         %xmm2, %xmm8            /* node_m1_raw */
+    pblendvb    %xmm8, %xmm4            /* xmm4 = R_m1 */
+
+    movdqa      %xmm5, %xmm0            /* xmm0 = WK[4..7] */
+    movdqa      %xmm12, %xmm1           /* st0 = r4_st0 */
+    movdqa      %xmm13, %xmm2           /* st1 = r4_st1 */
+    sha256rnds2 %xmm1, %xmm2            /* ROUNDS 4-5 FIRE IMMEDIATELY! */
+
+    /* Shadow of Rounds 4-7: finish MSG2, MSG1, m0, sha256msg1! */
+    por         %xmm4, %xmm6            /* xmm6 = MSG2 = L_m2 | R_m1 */
+    psubd       %xmm15, %xmm5           /* xmm5 = MSG1 = WK[4..7] - K[4..7] */
+    movdqa      %xmm14, %xmm4           /* xmm4 = m0 */
+    sha256msg1  %xmm5, %xmm4
+    pshufd      $0x0e, %xmm0, %xmm0
+    sha256rnds2 %xmm2, %xmm1            /* ROUNDS 6-7 */
+
+    call        .Lshani_1x_r8_63
 
     paddd       %xmm9, %xmm1
     paddd       %xmm10, %xmm2
@@ -1289,7 +1325,7 @@ sha256_xmss_path_shani:
     pshufd      $0x1b, %xmm1, %xmm12
     pshufd      $0xb1, %xmm2, %xmm2
     pblendw     $0xf0, %xmm2, %xmm12
-    pshufb      %xmm11, %xmm12
+    pshufb      .Lshuf_be32(%rip), %xmm12
     movdqu      %xmm12, 0(%rcx)
     ret
 .size sha256_xmss_path_shani, .-sha256_xmss_path_shani
@@ -2184,6 +2220,7 @@ sha256_tweak_T_and_fxmss_mid_shani:
 
     paddd       -40(%rsp), %xmm1
     paddd       -24(%rsp), %xmm2
+    movdqa      .Lshuf_st0_to_m1(%rip), %xmm11
     jmp         .Lfx_pipelined
 
 .Ltfx_no_path:
@@ -2318,11 +2355,11 @@ sha256_tweak_T_and_xmss_mid_shani:
 
     paddd       0(%rsp), %xmm1
     paddd       16(%rsp), %xmm2
-    movdqa      %xmm13, 32(%rsp)        /* r4_st0 */
-    movdqa      %xmm14, 48(%rsp)        /* r4_st1 */
+    movdqa      %xmm13, %xmm12          /* r4_st0 -> xmm12 */
+    movdqa      %xmm14, %xmm13          /* r4_st1 -> xmm13 */
+    movdqa      64(%rsp), %xmm14        /* m0     -> xmm14 */
 
     movl        %edi, %esi              /* leaf_index */
-    movq        %rsp, %rdi              /* r4_ctx ptr */
     movq        %r11, %rdx              /* xmss_auth */
     movq        %r10, %rcx              /* out_root */
     call        .Lxm_loop_core_st

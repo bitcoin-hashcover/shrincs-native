@@ -12,45 +12,22 @@ extern void sha256_precomp_r4_both_shani(
     void *ctx512,
     uint32_t *r4_shani_or_null
 );
-extern void sha256_tweak_T_rem_and_fxmss_mid_shani(
-    const uint32_t mid_shani[8],
-    const uint32_t cur_t_st[8],
-    const uint8_t *t_blocks_cur,
-    uint32_t h_d_nrem,
+extern void sha256_tail_T_and_fxmss_shani(
+    const uint32_t r4_shani[20],
+    uint8_t *t_buf,
+    uint8_t *tail_sorted,
+    uint32_t h_d_ntail,
     uint64_t leaf_index,
     const uint8_t *auth_path,
     uint8_t out_root[16]
 );
-extern void sha256_tweak_T_rem_and_xmss_mid_shani(
-    const uint32_t mid_shani[8],
-    const uint32_t cur_t_st[8],
-    const uint8_t *tsl_buf,
-    uint32_t li_and_tpos,
+extern void sha256_tail_T_and_xmss_shani(
+    const uint32_t r4_shani[20],
+    uint8_t *tsl_buf,
+    uint8_t *tail_sorted,
+    uint32_t li_and_ntail,
     const uint8_t *xmss_auth,
     uint8_t out_root[16]
-);
-extern void sha256_t_and_wots1_2x_shani(
-    uint32_t t_st[8],
-    const uint8_t *t_blk,
-    const uint32_t r4_shani[20],
-    uint32_t chain_idx,
-    uint32_t start_step,
-    uint32_t steps,
-    uint8_t node[16]
-);
-extern void sha256_wots_chain1_shani(
-    const uint32_t r4_ctx[20],
-    uint32_t chain_idx,
-    uint32_t start_step,
-    uint32_t steps,
-    uint8_t node[16]
-);
-extern void sha256_wots_chain2_shani(
-    const uint32_t r4_ctx[20],
-    uint32_t chain_idx_a, uint32_t start_a,
-    uint32_t chain_idx_b, uint32_t start_b,
-    uint32_t steps,
-    uint8_t node_a[16], uint8_t node_b[16]
 );
 extern void sha256_precomp_r4_shani(const uint32_t midstate[8], const uint8_t adrs16[16], uint32_t out_ctx[20]);
 extern void sha256_1blk_16_shani(const uint32_t midstate[8], const uint8_t block64[64], uint8_t out[16]);
@@ -198,107 +175,18 @@ static inline uint64_t pack_adrs_w23(uint64_t tree_index, uint8_t type, uint32_t
     return ((uint64_t)w3 << 32) | (uint64_t)w2;
 }
 
-/* Pure-ASM fused AVX-512VBMI2 bucket sort + WOTS-LPT + 2-way T||WOTS tail overlap!
- * Runs AVX-512 WOTS chains into t_buf + 22, then hides ALL SHA-NI tail hashes
- * inside the idle 50% SHA-NI pipeline of T_sf / T_sl prefix blocks!
- * Returns t_pos (number of T blocks already compressed into t_st[0..7]). */
-static SHRINCS_NOCLONE uint32_t avx512_run_wots_and_t_prefix(
-    const uint32_t mid_pair[16],
-    uint64_t adrs_w01,
-    uint64_t adrs_w23,
-    const uint8_t *sig_chains,
-    const uint8_t *indexes,
-    uint32_t chain_count,
-    uint8_t *t_buf,
-    uint32_t t_st[8]
-) {
-    avx512_r4_ctx_t ctx512;
-    uint32_t r4_shani[20];
-    sha256_precomp_r4_both_shani(mid_pair, adrs_w01, adrs_w23, &ctx512, r4_shani);
-
-    /* Copy initial mid_shani -> t_st */
-    memcpy(t_st, mid_pair + 8, 32);
-
-    /* Single uninterrupted pure-ASM AVX-512 call: fused VBMI2 sort + LPT loop! */
-    uint8_t tail_meta[48] __attribute__((aligned(16)));
-    uint32_t n_tail = sha256_wots_lpt_avx512(
-        &ctx512, sig_chains, indexes, chain_count, t_buf + 22, tail_meta
-    );
-
-    if (n_tail == 0) return 0u;
-
-    uint8_t *wots_pk = t_buf + 22;
-    if (n_tail == 1u) {
-        uint32_t c0 = tail_meta[0], s0 = tail_meta[1], r0 = tail_meta[2];
-        uint32_t ready_t = (22u + (c0 << 4)) >> 6;
-        if (ready_t > 0u) {
-            uint32_t st = (r0 < ready_t) ? r0 : ready_t;
-            sha256_t_and_wots1_2x_shani(t_st, t_buf, r4_shani, c0, s0, st, wots_pk + (c0 << 4));
-            if (r0 > st) sha256_wots_chain1_shani(r4_shani, c0, s0 + st, r0 - st, wots_pk + (c0 << 4));
-            return st;
-        }
-        sha256_wots_chain1_shani(r4_shani, c0, s0, r0, wots_pk + (c0 << 4));
-        return 0u;
-    }
-
-    /* Sort tail_meta by cid ASCENDING (n_tail <= 7) so tail_meta[0] is ALWAYS
-     * the lowest-cid pending chain, maximizing ready_T_blks as early as possible! */
-    uint32_t cid[12], step[12], rem[12];
-    for (uint32_t i = 0; i < n_tail; ++i) {
-        uint32_t c = tail_meta[i * 4u + 0u];
-        uint32_t s = tail_meta[i * 4u + 1u];
-        uint32_t r = tail_meta[i * 4u + 2u];
+/* Sort n <= 7 packed [cid, step, rem, 0] entries by cid (byte 0) ascending */
+static inline void sort_tail_by_cid(uint32_t *t, uint32_t n) {
+    for (uint32_t i = 1u; i < n; ++i) {
+        uint32_t v = t[i];
+        uint32_t c = v & 0xffu;
         uint32_t j = i;
-        while (j > 0 && cid[j - 1] > c) {
-            cid[j] = cid[j - 1]; step[j] = step[j - 1]; rem[j] = rem[j - 1];
+        while (j > 0u && (t[j - 1u] & 0xffu) > c) {
+            t[j] = t[j - 1u];
             j--;
         }
-        cid[j] = c; step[j] = s; rem[j] = r;
+        t[j] = v;
     }
-
-    uint32_t t_pos = 0u;
-    uint32_t head = 0u;
-    uint32_t live = n_tail;
-
-    while (live > 0) {
-        while (rem[head] == 0) head++;
-        uint32_t c0 = cid[head];
-        uint32_t ready_t = (22u + (c0 << 4)) >> 6;
-
-        if (t_pos < ready_t) {
-            /* Hide tail chain c0 inside idle 50% SHA-NI pipeline of T blocks t_pos..ready_t-1! */
-            uint32_t avail = ready_t - t_pos;
-            uint32_t st = (rem[head] < avail) ? rem[head] : avail;
-            sha256_t_and_wots1_2x_shani(
-                t_st, t_buf + (t_pos << 6), r4_shani,
-                c0, step[head], st, wots_pk + (c0 << 4)
-            );
-            t_pos += st;
-            step[head] += st;
-            rem[head] -= st;
-            if (rem[head] == 0) live--;
-        } else if (live >= 2u) {
-            /* Pair c0 (to unblock T ASAP!) with highest-rem other pending chain */
-            uint32_t best = head + 1u;
-            while (rem[best] == 0) best++;
-            for (uint32_t k = best + 1u; k < n_tail; ++k) {
-                if (rem[k] > rem[best]) best = k;
-            }
-            uint32_t st = (rem[head] < rem[best]) ? rem[head] : rem[best];
-            sha256_wots_chain2_shani(
-                r4_shani, c0, step[head], cid[best], step[best], st,
-                wots_pk + (c0 << 4), wots_pk + (cid[best] << 4)
-            );
-            step[head] += st; rem[head] -= st; if (rem[head] == 0) live--;
-            step[best] += st; rem[best] -= st; if (rem[best] == 0) live--;
-        } else {
-            sha256_wots_chain1_shani(r4_shani, c0, step[head], rem[head], wots_pk + (c0 << 4));
-            rem[head] = 0;
-            live = 0;
-        }
-    }
-
-    return t_pos;
 }
 
 static inline void convert_mid_to_shani(const uint32_t mid[8], uint32_t mid_shani[8]) {
@@ -576,13 +464,20 @@ static int verify_stateful_avx512(
     t_buf[9] = ADRS_SF_WOTS_C_PK;
     memset(t_buf + 10, 0, 12);
 
-    uint32_t t_st[8] __attribute__((aligned(16)));
-    uint32_t t_pos = avx512_run_wots_and_t_prefix(
+    avx512_r4_ctx_t ctx512;
+    uint32_t r4_shani[20];
+    sha256_precomp_r4_both_shani(
         mid_pair,
         pack_adrs_w01(leaf_height, leaf_index),
         pack_adrs_w23(leaf_index, ADRS_SF_WOTS_C_HASH, 0u),
-        wots_chains, indexes, WOTS_C_CHAIN_COUNT, t_buf, t_st
+        &ctx512, r4_shani
     );
+
+    uint32_t tail_u32[12] __attribute__((aligned(16)));
+    uint32_t n_tail = sha256_wots_lpt_avx512(
+        &ctx512, wots_chains, indexes, WOTS_C_CHAIN_COUNT, t_buf + 22, (uint8_t *)tail_u32
+    );
+    if (n_tail > 1u) sort_tail_by_cid(tail_u32, n_tail);
 
     /* Pad 9-block T_sf (total = 534B) with 3x SSE stores (zero memset/vzeroupper!) */
     __m128i z16 = _mm_setzero_si128();
@@ -592,12 +487,11 @@ static int verify_stateful_avx512(
     t_buf[534] = 0x80u;
     store_be64(t_buf + 568, (uint64_t)(64u + 534u) * 8u);
 
-    /* Fused remaining T_sf blocks + FXMSS Merkle path! */
+    /* Single uninterrupted SHA-NI call: ALL tail chains || T_sf prefix -> T_sf rem -> FXMSS path! */
     uint8_t node[16];
-    uint32_t n_rem = 9u - t_pos;
-    uint32_t h_d_nrem = (uint32_t)leaf_height | (leaf_depth << 8) | (n_rem << 24);
-    sha256_tweak_T_rem_and_fxmss_mid_shani(
-        mid_pair + 8, t_st, t_buf + (t_pos << 6), h_d_nrem, leaf_index, auth_path, node
+    uint32_t h_d_ntail = (uint32_t)leaf_height | (leaf_depth << 8) | (n_tail << 24);
+    sha256_tail_T_and_fxmss_shani(
+        r4_shani, t_buf, (uint8_t *)tail_u32, h_d_ntail, leaf_index, auth_path, node
     );
 
     return memcmp(node, sf_root, 16) == 0;
@@ -711,17 +605,23 @@ static int verify_stateless_avx512(
         tsl_buf[9] = ADRS_SL_WOTS_TW_PK;
         store_be32(tsl_buf + 10, leaf_index);
 
-        uint32_t t_st[8] __attribute__((aligned(16)));
-        uint32_t t_pos = avx512_run_wots_and_t_prefix(
+        uint32_t r4_shani[20];
+        sha256_precomp_r4_both_shani(
             mid_pair,
             pack_adrs_w01((uint8_t)layer, tree_index),
             pack_adrs_w23(tree_index, ADRS_SL_WOTS_TW_HASH, leaf_index),
-            wots_sig, indexes, WOTS_TW_CHAIN_COUNT, tsl_buf, t_st
+            &ctx512, r4_shani
         );
 
-        /* Fused remaining T_sl blocks + XMSS r4 precomp + 9-level XMSS path! */
-        sha256_tweak_T_rem_and_xmss_mid_shani(
-            mid_pair + 8, t_st, tsl_buf, leaf_index | (t_pos << 16), xmss_auth, cur_msg
+        uint32_t tail_u32[12] __attribute__((aligned(16)));
+        uint32_t n_tail = sha256_wots_lpt_avx512(
+            &ctx512, wots_sig, indexes, WOTS_TW_CHAIN_COUNT, tsl_buf + 22, (uint8_t *)tail_u32
+        );
+        if (n_tail > 1u) sort_tail_by_cid(tail_u32, n_tail);
+
+        /* Single uninterrupted SHA-NI call: ALL tail chains || T_sl prefix -> T_sl rem -> XMSS! */
+        sha256_tail_T_and_xmss_shani(
+            r4_shani, tsl_buf, (uint8_t *)tail_u32, leaf_index | (n_tail << 16), xmss_auth, cur_msg
         );
 
         leaf_index = (uint32_t)(tree_index & ((1u << SPHX_XMSS_HEIGHT) - 1u));
