@@ -76,6 +76,19 @@
     .byte 32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47
     .byte 48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63
 
+.p2align 6
+.Lw4_tbl:
+    .long  0<<16,  1<<16,  2<<16,  3<<16,  4<<16,  5<<16,  6<<16,  7<<16
+    .long  8<<16,  9<<16, 10<<16, 11<<16, 12<<16, 13<<16, 14<<16, 15<<16
+    .long 16<<16, 17<<16, 18<<16, 19<<16, 20<<16, 21<<16, 22<<16, 23<<16
+    .long 24<<16, 25<<16, 26<<16, 27<<16, 28<<16, 29<<16, 30<<16, 31<<16
+    .long 32<<16, 33<<16, 34<<16, 35<<16
+
+.p2align 6
+.Lw5hi_tbl:
+    .long 15<<16, 14<<16, 13<<16, 12<<16, 11<<16, 10<<16,  9<<16,  8<<16
+    .long  7<<16,  6<<16,  5<<16,  4<<16,  3<<16,  2<<16,  1<<16,  0<<16
+
 .text
 
 /* ============================================================================
@@ -434,21 +447,24 @@ sha256_wots_lpt_avx512:
     pushq       %r14
     pushq       %r15
     andq        $-64, %rsp
-    subq        $704, %rsp
+    subq        $1280, %rsp
     /* Stack layout (64-byte aligned):
-     *   0..255(%rsp)   : read-back scratch for finished lanes (64B store -> 4B load: ZERO STLF!)
-     *   256..319(%rsp) : w4[16]   (ALWAYS written as full 64B vmovdqa32!)
-     *   320..383(%rsp) : w5hi[16] (ALWAYS written as full 64B vmovdqa32!)
-     *   384..399(%rsp) : lane_id[16]
-     *   400..415(%rsp) : lane_rem[16]
-     *   416..543(%rsp) : q_id[128]  (room for 35 + 64B unaligned vpcompressb store)
-     *   544..671(%rsp) : q_rem[128] (room for 35 + 64B unaligned store)
-     *   672(%rsp)      : wots_pk ptr
-     *   680(%rsp)      : tail_out ptr
-     *   688(%rsp)      : q_len (u32)
+     *   0..255(%rsp)    : read-back scratch for finished lanes (64B store -> 4B load: ZERO STLF!)
+     *   256..319(%rsp)  : w4[16]   (ALWAYS written as full 64B vmovdqa32!)
+     *   320..383(%rsp)  : w5hi[16] (ALWAYS written as full 64B vmovdqa32!)
+     *   384..399(%rsp)  : lane_id[16]
+     *   400..415(%rsp)  : lane_rem[16]
+     *   416..543(%rsp)  : q_id[128]  (room for 35 + 64B unaligned vpcompressb store)
+     *   544..671(%rsp)  : q_rem[128] (room for 35 + 64B unaligned store)
+     *   672(%rsp)       : wots_pk ptr
+     *   680(%rsp)       : tail_out ptr
+     *   688(%rsp)       : q_len (u32)
+     *   692(%rsp)       : chain_count (u32)
+     *   704..1279(%rsp) : pre-bswapped sig_chains[36*16] (enables ZERO GPR->ZMM crossings on refill!)
      */
     movq        %r8, 672(%rsp)          /* wots_pk */
     movq        %r9, 680(%rsp)          /* tail_out */
+    movl        %ecx, 692(%rsp)         /* chain_count */
     movq        %rsi, %r12              /* sig_chains */
 
     /* Step 0: Fused AVX-512VBMI2 branchless bucket sort of indexes[0..chain_count-1]! */
@@ -507,8 +523,27 @@ sha256_wots_lpt_avx512:
     leaq        416(%rsp), %r14         /* q_id */
     leaq        544(%rsp), %r13         /* q_rem (callee-saved register, ZERO stack reload!) */
 
+    /* Bulk-bswap all sig_chains (512B for WOTS+C, 560B for WOTS-TW) -> 704(%rsp)!
+     * Eliminates 4 vpshufb in init AND ALL GPR->ZMM movbel+vpbroadcastd crossings on refills! */
+    vmovdqa32   .Lshuf512_be32(%rip), %zmm10
+    vmovdqu32     0(%r12), %zmm0; vpshufb %zmm10, %zmm0, %zmm0; vmovdqa32 %zmm0,  704(%rsp)
+    vmovdqu32    64(%r12), %zmm1; vpshufb %zmm10, %zmm1, %zmm1; vmovdqa32 %zmm1,  768(%rsp)
+    vmovdqu32   128(%r12), %zmm2; vpshufb %zmm10, %zmm2, %zmm2; vmovdqa32 %zmm2,  832(%rsp)
+    vmovdqu32   192(%r12), %zmm3; vpshufb %zmm10, %zmm3, %zmm3; vmovdqa32 %zmm3,  896(%rsp)
+    vmovdqu32   256(%r12), %zmm0; vpshufb %zmm10, %zmm0, %zmm0; vmovdqa32 %zmm0,  960(%rsp)
+    vmovdqu32   320(%r12), %zmm1; vpshufb %zmm10, %zmm1, %zmm1; vmovdqa32 %zmm1, 1024(%rsp)
+    vmovdqu32   384(%r12), %zmm2; vpshufb %zmm10, %zmm2, %zmm2; vmovdqa32 %zmm2, 1088(%rsp)
+    vmovdqu32   448(%r12), %zmm3; vpshufb %zmm10, %zmm3, %zmm3; vmovdqa32 %zmm3, 1152(%rsp)
+    cmpl        $32, 692(%rsp)
+    jbe         .Llpt_bswap_done
+    vmovdqu     512(%r12), %xmm0; vpshufb %xmm10, %xmm0, %xmm0; vmovdqa   %xmm0, 1216(%rsp)
+    vmovdqu     528(%r12), %xmm1; vpshufb %xmm10, %xmm1, %xmm1; vmovdqa   %xmm1, 1232(%rsp)
+    vmovdqu     544(%r12), %xmm2; vpshufb %xmm10, %xmm2, %xmm2; vmovdqa   %xmm2, 1248(%rsp)
+.Llpt_bswap_done:
+    leaq        704(%rsp), %r12         /* r12 = pre-bswapped sig_chains! */
+
     /* Fast path when q_len >= 16 (99.9% of WOTS+C / WOTS-TW):
-     *   - 16 loads into zmm0..zmm3 + 4 vpshufb + 8 in-lane vpunpck (ZERO cross-lane permutes!)
+     *   - 16 loads into zmm0..zmm3 + 8 in-lane vpunpck (already host-endian, ZERO vpshufb!)
      *   - w4 = q_id[0..15] << 16 in 2 ops; w5hi = (15 - q_rem[0..15]) << 16 in 3 ops! */
     cmpl        $16, %r9d
     jb          .Llpt_init_small
@@ -532,33 +567,27 @@ sha256_wots_lpt_avx512:
     vmovdqa32   %zmm5, 320(%rsp)        /* w5hi[0..15] */
 
     /* Load C0,C4,C8,C12 -> zmm0; C1,C5,C9,C13 -> zmm1; C2,C6,C10,C14 -> zmm2; C3,C7,C11,C15 -> zmm3 */
-    movzbl      0(%r14), %eax;  shll $4, %eax; vmovdqu32 (%r12, %rax, 1), %xmm0
+    movzbl      0(%r14), %eax;  shll $4, %eax; vmovdqa32 (%r12, %rax, 1), %xmm0
     movzbl      4(%r14), %eax;  shll $4, %eax; vinserti32x4 $1, (%r12, %rax, 1), %zmm0, %zmm0
     movzbl      8(%r14), %eax;  shll $4, %eax; vinserti32x4 $2, (%r12, %rax, 1), %zmm0, %zmm0
     movzbl      12(%r14), %eax; shll $4, %eax; vinserti32x4 $3, (%r12, %rax, 1), %zmm0, %zmm0
 
-    movzbl      1(%r14), %eax;  shll $4, %eax; vmovdqu32 (%r12, %rax, 1), %xmm1
+    movzbl      1(%r14), %eax;  shll $4, %eax; vmovdqa32 (%r12, %rax, 1), %xmm1
     movzbl      5(%r14), %eax;  shll $4, %eax; vinserti32x4 $1, (%r12, %rax, 1), %zmm1, %zmm1
     movzbl      9(%r14), %eax;  shll $4, %eax; vinserti32x4 $2, (%r12, %rax, 1), %zmm1, %zmm1
     movzbl      13(%r14), %eax; shll $4, %eax; vinserti32x4 $3, (%r12, %rax, 1), %zmm1, %zmm1
 
-    movzbl      2(%r14), %eax;  shll $4, %eax; vmovdqu32 (%r12, %rax, 1), %xmm2
+    movzbl      2(%r14), %eax;  shll $4, %eax; vmovdqa32 (%r12, %rax, 1), %xmm2
     movzbl      6(%r14), %eax;  shll $4, %eax; vinserti32x4 $1, (%r12, %rax, 1), %zmm2, %zmm2
     movzbl      10(%r14), %eax; shll $4, %eax; vinserti32x4 $2, (%r12, %rax, 1), %zmm2, %zmm2
     movzbl      14(%r14), %eax; shll $4, %eax; vinserti32x4 $3, (%r12, %rax, 1), %zmm2, %zmm2
 
-    movzbl      3(%r14), %eax;  shll $4, %eax; vmovdqu32 (%r12, %rax, 1), %xmm3
+    movzbl      3(%r14), %eax;  shll $4, %eax; vmovdqa32 (%r12, %rax, 1), %xmm3
     movzbl      7(%r14), %eax;  shll $4, %eax; vinserti32x4 $1, (%r12, %rax, 1), %zmm3, %zmm3
     movzbl      11(%r14), %eax; shll $4, %eax; vinserti32x4 $2, (%r12, %rax, 1), %zmm3, %zmm3
     movzbl      15(%r14), %eax; shll $4, %eax; vinserti32x4 $3, (%r12, %rax, 1), %zmm3, %zmm3
 
-    /* Byte-swap all 16 chains + 8-instruction in-lane 4x4 transpose -> cur_a..d in zmm0..zmm3! */
-    vmovdqa32   .Lshuf512_be32(%rip), %zmm8
-    vpshufb     %zmm8, %zmm0, %zmm0
-    vpshufb     %zmm8, %zmm1, %zmm1
-    vpshufb     %zmm8, %zmm2, %zmm2
-    vpshufb     %zmm8, %zmm3, %zmm3
-
+    /* 8-instruction in-lane 4x4 transpose -> cur_a..d in zmm0..zmm3 (already host-endian!) */
     vpunpckldq  %zmm1, %zmm0, %zmm4     /* t0 */
     vpunpckhdq  %zmm1, %zmm0, %zmm5     /* t1 */
     vpunpckldq  %zmm3, %zmm2, %zmm6     /* t2 */
@@ -608,14 +637,10 @@ sha256_wots_lpt_avx512:
     shll        $4, %r11d
     addq        %r12, %r11
 
-    movbel      0(%r11),  %edx
-    vpbroadcastd %edx, %zmm0 {%k1}
-    movbel      4(%r11),  %edx
-    vpbroadcastd %edx, %zmm1 {%k1}
-    movbel      8(%r11),  %edx
-    vpbroadcastd %edx, %zmm2 {%k1}
-    movbel      12(%r11), %edx
-    vpbroadcastd %edx, %zmm3 {%k1}
+    vpbroadcastd 0(%r11),  %zmm0 {%k1}
+    vpbroadcastd 4(%r11),  %zmm1 {%k1}
+    vpbroadcastd 8(%r11),  %zmm2 {%k1}
+    vpbroadcastd 12(%r11), %zmm3 {%k1}
 
     movl        %r10d, %edx
     shll        $16, %edx
@@ -639,16 +664,12 @@ sha256_wots_lpt_avx512:
     cmpl        $8, %r15d
     jb          .Llpt_tail
 
-    /* Horizontal min_epu8 of lane_rem[0..15] (already in xmm15 on loop back, loaded cleanly!) */
+    /* 4-op horizontal min_epu8 via vphminposuw (6 cycles vs 12 cycles!) */
     vmovdqa     400(%rsp), %xmm6
     vpsrldq     $8, %xmm6, %xmm7
     vpminub     %xmm7, %xmm6, %xmm7
-    vpsrldq     $4, %xmm7, %xmm8
-    vpminub     %xmm8, %xmm7, %xmm7
-    vpsrldq     $2, %xmm7, %xmm8
-    vpminub     %xmm8, %xmm7, %xmm7
-    vpsrldq     $1, %xmm7, %xmm8
-    vpminub     %xmm8, %xmm7, %xmm7
+    vpmovzxbw   %xmm7, %xmm7
+    vphminposuw %xmm7, %xmm7
     vmovd       %xmm7, %edx
     andl        $0xff, %edx             /* edx = min_rem */
 
@@ -715,35 +736,26 @@ sha256_wots_lpt_avx512:
     movzbl      (%r14, %r11, 1), %r10d  /* new cid */
     movzbl      (%r13, %r11, 1), %edx   /* new rem */
     movb        %r10b, 384(%rsp, %rax, 1)
-    vpbroadcastb %edx, %xmm15 {%k1}     /* patch lane_rem[l] in xmm15! */
+    vpbroadcastb (%r13, %r11, 1), %xmm15 {%k1} /* ZERO GPR->XMM crossing! */
 
-    movl        $15, %r11d
-    subl        %edx, %r11d
-    shll        $16, %r11d
-    vpbroadcastd %r11d, %zmm5 {%k1}     /* w5hi = (15 - new_rem) << 16 (no indexes[] load!) */
+    leaq        .Lw5hi_tbl(%rip), %r11
+    vpbroadcastd (%r11, %rdx, 4), %zmm5 {%k1}  /* ZERO GPR->ZMM crossing! */
+    leaq        .Lw4_tbl(%rip), %r11
+    vpbroadcastd (%r11, %r10, 4), %zmm4 {%k1}  /* ZERO GPR->ZMM crossing! */
 
     movl        %r10d, %r11d
     shll        $4, %r11d
     addq        %r12, %r11
 
-    movbel      0(%r11),  %edx
-    vpbroadcastd %edx, %zmm0 {%k1}
-    movbel      4(%r11),  %edx
-    vpbroadcastd %edx, %zmm1 {%k1}
-    movbel      8(%r11),  %edx
-    vpbroadcastd %edx, %zmm2 {%k1}
-    movbel      12(%r11), %edx
-    vpbroadcastd %edx, %zmm3 {%k1}
-
-    movl        %r10d, %edx
-    shll        $16, %edx
-    vpbroadcastd %edx, %zmm4 {%k1}
+    vpbroadcastd 0(%r11),  %zmm0 {%k1}         /* ZERO movbel, ZERO GPR->ZMM crossing! */
+    vpbroadcastd 4(%r11),  %zmm1 {%k1}
+    vpbroadcastd 8(%r11),  %zmm2 {%k1}
+    vpbroadcastd 12(%r11), %zmm3 {%k1}
     jmp         .Llpt_refill_loop
 
 .Llpt_lane_retire:
     movb        $0xff, 384(%rsp, %rax, 1)
-    movl        $0xff, %edx
-    vpbroadcastb %edx, %xmm15 {%k1}     /* mark lane retired in xmm15! */
+    vpbroadcastb .Lvec_ff(%rip), %xmm15 {%k1}  /* ZERO GPR->XMM crossing! */
     decl        %r15d
     jmp         .Llpt_refill_loop
 

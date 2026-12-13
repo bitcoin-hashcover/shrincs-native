@@ -2332,104 +2332,508 @@ sha256_tweak_T_and_xmss_mid_shani:
 .size sha256_tweak_T_and_xmss_mid_shani, .-sha256_tweak_T_and_xmss_mid_shani
 
 /* ============================================================================
- * 16. void sha256_t_and_wots1_2x_shani(uint32_t t_st[8],             // rdi
- *                                      const uint8_t *t_blk,         // rsi
- *                                      const uint32_t r4_shani[20],  // rdx
- *                                      uint32_t chain_idx,           // ecx
- *                                      uint32_t start_step,          // r8d
- *                                      uint32_t steps,               // r9d (>=1)
- *                                      uint8_t node[16])             // [rsp+8]
+ * 16. Fused WOTS tail (2-way T||WOTS, 2-way WOTS, 1-way WOTS) + T_rem + XMSS/FXMSS!
  *
- * 2-way interleaved SHA-NI: Stream A compresses `steps` blocks of T_sf/T_sl
- * while Stream B advances 1 WOTS tail chain by `steps` F-iterations in the
- * idle 50% SHA-NI pipeline slots (~2.5 ns marginal cost per WOTS hash!!).
+ * Keeps t_st LIVE in (xmm1, xmm2) across ALL tail chains straight into T_rem + XMSS/FXMSS!
+ * Eliminates memcpy(t_st), per-chain call overhead, and intermediate t_st store/reloads!
+ *
+ * Internal helper .Ltail_and_t_core:
+ *   Inputs:
+ *     xmm1, xmm2 = mid_st0, mid_st1 (live t_st!)
+ *     r8  = .Lsha256_k (preserved!)
+ *     r12 = t_buf (wots_pk = t_buf + 22) (preserved!)
+ *     r13 = tail_sorted (n_tail x 4B [cid, step, rem, 0], sorted cid ASC, writable) (preserved!)
+ *     r14 = r4_shani[20] (0/16=mid, 32/48=r4, 64=W0..3) (preserved!)
+ *     ebx = n_tail (>= 1) (preserved!)
+ *   Outputs:
+ *     eax = t_pos (0..8)
+ *     xmm1, xmm2 = updated t_st0, t_st1 (LIVE!)
+ *   Clobbers: rax, rcx, rdx, rsi, rdi, r9, r10, r11, xmm0, xmm3..xmm15
  * ============================================================================ */
-.globl sha256_t_and_wots1_2x_shani
-.type sha256_t_and_wots1_2x_shani, @function
 .p2align 5
-sha256_t_and_wots1_2x_shani:
-    movq        8(%rsp), %r10           /* node[16] */
-    subq        $72, %rsp               /* 0..15: chB, 16..31: abcdB, 32..47: save_t0, 48..63: save_t1 */
-
-    shll        $16, %ecx
-    shll        $16, %r8d
-    movl        %ecx, 0(%rsp)
-    movl        %r8d, 4(%rsp)
-    movq        $0, 8(%rsp)
-
-    movdqa      .Lshuf_be32(%rip), %xmm0
-    movdqu      0(%r10), %xmm9
-    pshufb      %xmm0, %xmm9
-    movdqa      %xmm9, 16(%rsp)         /* abcdB */
-
-    movdqu      0(%rdi), %xmm1          /* cur T st0 */
-    movdqu      16(%rdi), %xmm2         /* cur T st1 */
-    leaq        .Lsha256_k(%rip), %r8
+.Ltail_and_t_core:
+    subq        $88, %rsp               /* 0..15: chB, 16..31: chA, 32..47: sv_t0, 48..63: sv_t1, 64: ptrA, 72: ptrB */
+    xorl        %ecx, %ecx              /* ecx = t_pos = 0 */
+    xorl        %esi, %esi              /* esi = head = 0 */
+    movl        %ebx, %edi              /* edi = live = n_tail */
 
 .p2align 4
-.Ltw2_loop:
+.Ltat_while:
+    testl       %edi, %edi
+    jz          .Ltat_done
+
+.Ltat_skip_zero:
+    movzbl      2(%r13, %rsi, 4), %eax  /* rem[head] */
+    testl       %eax, %eax
+    jnz         .Ltat_have_head
+    incl        %esi
+    jmp         .Ltat_skip_zero
+
+.Ltat_have_head:
+    movzbl      0(%r13, %rsi, 4), %r10d /* c0 = cid[head] */
+    movl        %r10d, %r9d
+    shll        $4, %r9d
+    addl        $22, %r9d
+    shrl        $6, %r9d                /* r9d = ready_t = (22 + 16*c0) >> 6 */
+    cmpl        %r9d, %ecx
+    jae         .Ltat_no_t
+
+    /* === HOT PATH: 2-way T_blk[t_pos..t_pos+st-1] || WOTS(c0, step0, st) === */
+    subl        %ecx, %r9d              /* avail = ready_t - t_pos */
+    movl        %eax, %edx              /* edx = rem[head] */
+    cmpl        %r9d, %edx
+    cmoval      %r9d, %edx              /* edx = st = min(rem[head], avail) (>= 1) */
+
+    movzbl      1(%r13, %rsi, 4), %r9d  /* r9d = start_step */
+    subl        %edx, %eax
+    movb        %al, 2(%r13, %rsi, 4)   /* rem[head] -= st */
+    jnz         .Ltat_tw_alive
+    decl        %edi                    /* live-- */
+.Ltat_tw_alive:
+    leal        (%r9, %rdx, 1), %eax
+    movb        %al, 1(%r13, %rsi, 4)   /* step[head] += st */
+
+    /* Build t_blk ptr in r11 = t_buf + (t_pos << 6), advance t_pos += st */
+    movl        %ecx, %r11d
+    shll        $6, %r11d
+    addq        %r12, %r11
+    addl        %edx, %ecx
+
+    /* Build chB = [c0<<16, start_step<<16, 0, 0] at 0(%rsp) and node_ptr in r10 */
+    movl        %r10d, %eax
+    shll        $16, %eax
+    movl        %eax, 0(%rsp)
+    shll        $16, %r9d
+    movl        %r9d, 4(%rsp)
+    movq        $0, 8(%rsp)
+
+    shll        $4, %r10d
+    leaq        22(%r12, %r10, 1), %r10 /* node_ptr = t_buf + 22 + c0*16 */
+
+    /* Load node (BE) -> host-u32 -> initial m1B, m2B, m3B */
+    movdqu      0(%r10), %xmm9
+    pshufb      .Lshuf_be32(%rip), %xmm9
+    movdqa      %xmm9, %xmm13
+    pshufb      .Lshuf_abcd_to_msg1(%rip), %xmm13
+    por         0(%rsp), %xmm13
+    movdqa      %xmm9, %xmm14
+    pshufb      .Lshuf_abcd_to_msg2(%rip), %xmm14
+    por         .Lf_pad_msg2(%rip), %xmm14
+    movdqa      .Lf_msg3(%rip), %xmm15
+
+.p2align 4
+.Ltat_tw2_loop:
     movdqa      %xmm1, 32(%rsp)         /* save T st0 */
     movdqa      %xmm2, 48(%rsp)         /* save T st1 */
 
     movdqa      .Lshuf_be32(%rip), %xmm3
-    movdqu      0(%rsi), %xmm4
+    movdqu      0(%r11), %xmm4
     pshufb      %xmm3, %xmm4
-    movdqu      16(%rsi), %xmm5
+    movdqu      16(%r11), %xmm5
     pshufb      %xmm3, %xmm5
-    movdqu      32(%rsi), %xmm6
+    movdqu      32(%r11), %xmm6
     pshufb      %xmm3, %xmm6
-    movdqu      48(%rsi), %xmm7
+    movdqu      48(%r11), %xmm7
     pshufb      %xmm3, %xmm7
+    addq        $64, %r11
 
-    /* Stream A rounds 0..3 overlapped with Stream B (WOTS F) MSG1/MSG2 prep! */
+    /* Overlap Stream A (T) rounds 0..3 with loading Stream B (WOTS) r4 state! */
     movdqa      %xmm4, %xmm0
     paddd       0(%r8), %xmm0
     sha256rnds2 %xmm1, %xmm2            /* A r0..1 */
-
-    movdqu      32(%rdx), %xmm9         /* st0B = r4_st0 */
-    movdqu      48(%rdx), %xmm10        /* st1B = r4_st1 */
-    movdqu      64(%rdx), %xmm12        /* m0B  = W0..W3 */
-    movdqa      16(%rsp), %xmm13        /* abcdB */
-    movdqa      %xmm13, %xmm14
-
+    movdqu      32(%r14), %xmm9         /* st0B = r4_st0 */
+    movdqu      48(%r14), %xmm10        /* st1B = r4_st1 */
+    movdqu      64(%r14), %xmm12        /* m0B  = W0..W3 */
     pshufd      $0x0e, %xmm0, %xmm0
     sha256rnds2 %xmm2, %xmm1            /* A r2..3 */
 
-    pshufb      .Lshuf_abcd_to_msg1(%rip), %xmm13
-    por         0(%rsp), %xmm13         /* m1B */
-    pshufb      .Lshuf_abcd_to_msg2(%rip), %xmm14
-    por         .Lf_pad_msg2(%rip), %xmm14 /* m2B */
-    movdqa      .Lf_msg3(%rip), %xmm15  /* m3B */
-
     call        .Lshani_2x_r4_63
 
-    /* Finalize Stream A (T) */
+    /* Finalize Stream A (T) -> xmm1, xmm2 stay LIVE! */
     paddd       32(%rsp), %xmm1
     paddd       48(%rsp), %xmm2
-    addq        $64, %rsi
 
-    /* Finalize Stream B (WOTS F) */
-    movdqu      0(%rdx), %xmm3
-    movdqu      16(%rdx), %xmm8
+    /* Finalize Stream B (WOTS) */
+    movdqu      0(%r14), %xmm3
+    movdqu      16(%r14), %xmm8
     paddd       %xmm3, %xmm9
     paddd       %xmm8, %xmm10
+
+    decl        %edx
+    jz          .Ltat_tw2_done
+
+    /* Direct st0B/st1B -> m1B/m2B for next step (zero pshufd+pblendw+store+reload!) */
+    addl        $0x00010000, 4(%rsp)
+    movdqa      %xmm9, %xmm13
+    pshufb      .Lshuf_st0_to_m1(%rip), %xmm13
+    movdqa      %xmm10, %xmm0
+    pshufb      .Lshuf_st1_to_m1(%rip), %xmm0
+    por         %xmm0, %xmm13
+    por         0(%rsp), %xmm13
+    movdqa      %xmm10, %xmm14
+    pshufb      .Lshuf_st1_to_m2l(%rip), %xmm14
+    por         .Lf_pad_msg2(%rip), %xmm14
+    movdqa      .Lf_msg3(%rip), %xmm15
+    jmp         .Ltat_tw2_loop
+
+.Ltat_tw2_done:
     pshufd      $0x1b, %xmm9, %xmm9
     pshufd      $0xb1, %xmm10, %xmm10
     pblendw     $0xf0, %xmm10, %xmm9
-    movdqa      %xmm9, 16(%rsp)
-    addl        $0x00010000, 4(%rsp)
-
-    decl        %r9d
-    jnz         .Ltw2_loop
-
-    movdqu      %xmm1, 0(%rdi)
-    movdqu      %xmm2, 16(%rdi)
-    movdqa      16(%rsp), %xmm9
     pshufb      .Lshuf_be32(%rip), %xmm9
     movdqu      %xmm9, 0(%r10)
+    jmp         .Ltat_while
 
-    addq        $72, %rsp
+.p2align 4
+.Ltat_no_t:
+    /* t_pos >= ready_t: save live T st0/st1 to 32/48(%rsp) while running WOTS 2x or 1x */
+    movdqa      %xmm1, 32(%rsp)
+    movdqa      %xmm2, 48(%rsp)
+    cmpl        $2, %edi
+    jb          .Ltat_1x
+
+    /* === 2-way WOTS: pair head (c0) with highest-rem other live chain (best) === */
+    leal        1(%rsi), %r9d           /* k = head + 1 */
+    xorl        %r11d, %r11d            /* max_rem = 0 */
+    xorl        %edx, %edx              /* best_idx = 0 */
+.Ltat_find_best:
+    cmpl        %ebx, %r9d
+    jae         .Ltat_best_found
+    movzbl      2(%r13, %r9, 4), %eax
+    cmpl        %r11d, %eax
+    jbe         .Ltat_next_k
+    movl        %eax, %r11d
+    movl        %r9d, %edx
+.Ltat_next_k:
+    incl        %r9d
+    jmp         .Ltat_find_best
+
+.Ltat_best_found:
+    /* edx = best_idx, r11d = rem[best], r10d = c0 */
+    movzbl      2(%r13, %rsi, 4), %eax  /* rem[head] */
+    movl        %eax, %r9d
+    cmpl        %r11d, %r9d
+    cmoval      %r11d, %r9d             /* r9d = st = min(rem[head], rem[best]) */
+
+    /* Update head */
+    subl        %r9d, %eax
+    movb        %al, 2(%r13, %rsi, 4)
+    jnz         .Ltat_2x_ha
+    decl        %edi
+.Ltat_2x_ha:
+    movzbl      1(%r13, %rsi, 4), %eax  /* start_a */
+    movl        %r10d, %r11d
+    shll        $16, %r11d
+    movl        %r11d, 16(%rsp)         /* chA.cid */
+    movl        %eax, %r11d
+    addl        %r9d, %r11d
+    movb        %r11b, 1(%r13, %rsi, 4)
+    shll        $16, %eax
+    movl        %eax, 20(%rsp)          /* chA.step */
+    movq        $0, 24(%rsp)
+    shll        $4, %r10d
+    leaq        22(%r12, %r10, 1), %r10
+    movq        %r10, 64(%rsp)          /* ptrA */
+
+    /* Update best */
+    movzbl      2(%r13, %rdx, 4), %eax
+    subl        %r9d, %eax
+    movb        %al, 2(%r13, %rdx, 4)
+    jnz         .Ltat_2x_ba
+    decl        %edi
+.Ltat_2x_ba:
+    movzbl      0(%r13, %rdx, 4), %r10d /* cB */
+    movzbl      1(%r13, %rdx, 4), %eax  /* start_b */
+    movl        %r10d, %r11d
+    shll        $16, %r11d
+    movl        %r11d, 0(%rsp)          /* chB.cid */
+    movl        %eax, %r11d
+    addl        %r9d, %r11d
+    movb        %r11b, 1(%r13, %rdx, 4)
+    shll        $16, %eax
+    movl        %eax, 4(%rsp)           /* chB.step */
+    movq        $0, 8(%rsp)
+    shll        $4, %r10d
+    leaq        22(%r12, %r10, 1), %r10
+    movq        %r10, 72(%rsp)          /* ptrB */
+
+    /* Note: restore t_pos? Oops, we didn't clobber %ecx after removing leal .., %ecx! */
+    movq        64(%rsp), %r11
+    movdqu      0(%r11), %xmm1
+    pshufb      .Lshuf_be32(%rip), %xmm1
+    movdqa      %xmm1, %xmm5; pshufb .Lshuf_abcd_to_msg1(%rip), %xmm5; por 16(%rsp), %xmm5
+    movdqa      %xmm1, %xmm6; pshufb .Lshuf_abcd_to_msg2(%rip), %xmm6; por .Lf_pad_msg2(%rip), %xmm6
+    movdqa      .Lf_msg3(%rip), %xmm7
+
+    movdqu      0(%r10), %xmm9
+    pshufb      .Lshuf_be32(%rip), %xmm9
+    movdqa      %xmm9, %xmm13; pshufb .Lshuf_abcd_to_msg1(%rip), %xmm13; por 0(%rsp), %xmm13
+    movdqa      %xmm9, %xmm14; pshufb .Lshuf_abcd_to_msg2(%rip), %xmm14; por .Lf_pad_msg2(%rip), %xmm14
+    movdqa      .Lf_msg3(%rip), %xmm15
+
+.p2align 4
+.Ltat_w2_loop:
+    movdqu      32(%r14), %xmm1;  movdqu 48(%r14), %xmm2;  movdqu 64(%r14), %xmm4
+    movdqu      32(%r14), %xmm9;  movdqu 48(%r14), %xmm10; movdqu 64(%r14), %xmm12
+    call        .Lshani_2x_r4_63
+    movdqu      0(%r14), %xmm3;   movdqu 16(%r14), %xmm8
+    paddd       %xmm3, %xmm1;     paddd %xmm8, %xmm2
+    paddd       %xmm3, %xmm9;     paddd %xmm8, %xmm10
+    decl        %r9d
+    jz          .Ltat_w2_done
+    addl        $0x00010000, 20(%rsp)
+    addl        $0x00010000, 4(%rsp)
+    movdqa      %xmm1, %xmm5;  pshufb .Lshuf_st0_to_m1(%rip), %xmm5
+    movdqa      %xmm2, %xmm0;  pshufb .Lshuf_st1_to_m1(%rip), %xmm0
+    por         %xmm0, %xmm5;  por 16(%rsp), %xmm5
+    movdqa      %xmm2, %xmm6;  pshufb .Lshuf_st1_to_m2l(%rip), %xmm6; por .Lf_pad_msg2(%rip), %xmm6
+    movdqa      .Lf_msg3(%rip), %xmm7
+    movdqa      %xmm9, %xmm13; pshufb .Lshuf_st0_to_m1(%rip), %xmm13
+    movdqa      %xmm10, %xmm0; pshufb .Lshuf_st1_to_m1(%rip), %xmm0
+    por         %xmm0, %xmm13; por 0(%rsp), %xmm13
+    movdqa      %xmm10, %xmm14; pshufb .Lshuf_st1_to_m2l(%rip), %xmm14; por .Lf_pad_msg2(%rip), %xmm14
+    movdqa      .Lf_msg3(%rip), %xmm15
+    jmp         .Ltat_w2_loop
+
+.Ltat_w2_done:
+    movdqa      .Lshuf_be32(%rip), %xmm3
+    pshufd      $0x1b, %xmm1, %xmm1; pshufd $0xb1, %xmm2, %xmm2; pblendw $0xf0, %xmm2, %xmm1
+    pshufb      %xmm3, %xmm1; movdqu %xmm1, 0(%r11)
+    pshufd      $0x1b, %xmm9, %xmm9; pshufd $0xb1, %xmm10, %xmm10; pblendw $0xf0, %xmm10, %xmm9
+    pshufb      %xmm3, %xmm9; movdqu %xmm9, 0(%r10)
+    movdqa      32(%rsp), %xmm1
+    movdqa      48(%rsp), %xmm2
+    jmp         .Ltat_while
+
+.p2align 4
+.Ltat_1x:
+    /* === 1-way WOTS for final remaining chain c0 === */
+    movzbl      2(%r13, %rsi, 4), %r9d  /* st = rem[head] */
+    movzbl      1(%r13, %rsi, 4), %eax  /* start_step */
+    movl        %r10d, %r11d
+    shll        $16, %r11d
+    movl        %r11d, 0(%rsp)
+    shll        $16, %eax
+    movl        %eax, 4(%rsp)
+    movq        $0, 8(%rsp)
+    shll        $4, %r10d
+    leaq        22(%r12, %r10, 1), %r10
+
+    movdqu      0(%r10), %xmm1
+    pshufb      .Lshuf_be32(%rip), %xmm1
+    movdqa      %xmm1, %xmm5; pshufb .Lshuf_abcd_to_msg1(%rip), %xmm5; por 0(%rsp), %xmm5
+    movdqa      %xmm1, %xmm6; pshufb .Lshuf_abcd_to_msg2(%rip), %xmm6; por .Lf_pad_msg2(%rip), %xmm6
+    movdqa      .Lf_msg3(%rip), %xmm7
+    movdqu      0(%r14), %xmm9
+    movdqu      16(%r14), %xmm10
+    movdqu      32(%r14), %xmm11
+    movdqu      48(%r14), %xmm12
+    movdqu      64(%r14), %xmm13
+
+.p2align 4
+.Ltat_w1_loop:
+    movdqa      %xmm11, %xmm1
+    movdqa      %xmm12, %xmm2
+    movdqa      %xmm13, %xmm4
+    call        .Lshani_1x_r4_63
+    paddd       %xmm9, %xmm1
+    paddd       %xmm10, %xmm2
+    decl        %r9d
+    jz          .Ltat_w1_done
+    addl        $0x00010000, 4(%rsp)
+    movdqa      %xmm1, %xmm5; pshufb .Lshuf_st0_to_m1(%rip), %xmm5
+    movdqa      %xmm2, %xmm0; pshufb .Lshuf_st1_to_m1(%rip), %xmm0
+    por         %xmm0, %xmm5; por 0(%rsp), %xmm5
+    movdqa      %xmm2, %xmm6; pshufb .Lshuf_st1_to_m2l(%rip), %xmm6; por .Lf_pad_msg2(%rip), %xmm6
+    movdqa      .Lf_msg3(%rip), %xmm7
+    jmp         .Ltat_w1_loop
+
+.Ltat_w1_done:
+    pshufd      $0x1b, %xmm1, %xmm1
+    pshufd      $0xb1, %xmm2, %xmm2
+    pblendw     $0xf0, %xmm2, %xmm1
+    pshufb      .Lshuf_be32(%rip), %xmm1
+    movdqu      %xmm1, 0(%r10)
+    movdqa      32(%rsp), %xmm1
+    movdqa      48(%rsp), %xmm2
+
+.Ltat_done:
+    movl        %ecx, %eax              /* return t_pos */
+    addq        $88, %rsp
     ret
-.size sha256_t_and_wots1_2x_shani, .-sha256_t_and_wots1_2x_shani
+
+/* ============================================================================
+ * 17. Fused WOTS tail + T_sl + XMSS in ONE uninterrupted SHA-NI call!
+ *     void sha256_tail_T_and_xmss_shani(const uint32_t r4_shani[20],  // rdi
+ *                                       uint8_t *tsl_buf,             // rsi
+ *                                       uint8_t *tail_sorted,         // rdx
+ *                                       uint32_t li_and_ntail,        // ecx
+ *                                       const uint8_t *xmss_auth,     // r8
+ *                                       uint8_t out_root[16])         // r9
+ * ============================================================================ */
+.globl sha256_tail_T_and_xmss_shani
+.type sha256_tail_T_and_xmss_shani, @function
+.p2align 5
+sha256_tail_T_and_xmss_shani:
+    movl        %ecx, %eax
+    shrl        $16, %eax               /* n_tail */
+    testl       %eax, %eax
+    jz          .Lttx_no_tail
+
+    pushq       %rbx
+    pushq       %r12
+    pushq       %r13
+    pushq       %r14
+    subq        $40, %rsp               /* 0: xmss_auth, 8: out_root, 16: leaf_index */
+    movq        %r8, 0(%rsp)
+    movq        %r9, 8(%rsp)
+    movzwl      %cx, %r9d
+    movl        %r9d, 16(%rsp)
+
+    movl        %eax, %ebx              /* n_tail */
+    movq        %rsi, %r12              /* tsl_buf */
+    movq        %rdx, %r13              /* tail_sorted */
+    movq        %rdi, %r14              /* r4_shani */
+    leaq        .Lsha256_k(%rip), %r8
+    movdqu      0(%r14), %xmm1          /* t_st0 = mid_st0 */
+    movdqu      16(%r14), %xmm2         /* t_st1 = mid_st1 */
+
+    call        .Ltail_and_t_core       /* returns eax = t_pos, xmm1/xmm2 LIVE! */
+
+    /* Prepare exact state for .Ltxm_t_loop */
+    movdqu      0(%r14), %xmm14         /* mid_st0 */
+    movdqu      16(%r14), %xmm15        /* mid_st1 */
+    movdqa      .Lshuf_be32(%rip), %xmm11
+    movdqu      0(%r12), %xmm13
+    pand        .Lmask_adrs9(%rip), %xmm13
+    por         .Ladrs_xmss_type(%rip), %xmm13
+    pshufb      %xmm11, %xmm13          /* W0..3 for ADRS_SL_XMSS_TREE */
+
+    movl        %eax, %esi
+    shll        $6, %esi
+    addq        %r12, %rsi              /* tsl_buf + t_pos*64 */
+    movl        $9, %edx
+    subl        %eax, %edx
+    movl        %edx, %eax              /* 9 - t_pos blocks before final block (always >= 1!) */
+
+    movq        0(%rsp), %r11           /* xmss_auth */
+    movq        8(%rsp), %r10           /* out_root */
+    movl        16(%rsp), %edi          /* leaf_index */
+
+    addq        $40, %rsp
+    popq        %r14
+    popq        %r13
+    popq        %r12
+    popq        %rbx
+
+    subq        $88, %rsp
+    movdqa      %xmm13, 64(%rsp)
+    jmp         .Ltxm_t_loop
+
+.p2align 4
+.Lttx_no_tail:
+    /* Fast path: n_tail == 0 -> directly into T_sl (all 10 blocks) + XMSS! */
+    subq        $88, %rsp
+    movq        %r9, %r10               /* out_root */
+    movq        %r8, %r11               /* xmss_auth */
+    leaq        .Lsha256_k(%rip), %r8
+    movdqa      .Lshuf_be32(%rip), %xmm11
+    movdqu      0(%rdi), %xmm1
+    movdqu      16(%rdi), %xmm2
+    movdqa      %xmm1, %xmm14
+    movdqa      %xmm2, %xmm15
+    movdqu      0(%rsi), %xmm13
+    pand        .Lmask_adrs9(%rip), %xmm13
+    por         .Ladrs_xmss_type(%rip), %xmm13
+    pshufb      %xmm11, %xmm13
+    movdqa      %xmm13, 64(%rsp)
+    movzwl      %cx, %edi               /* leaf_index */
+    movl        $9, %eax
+    jmp         .Ltxm_t_loop
+.size sha256_tail_T_and_xmss_shani, .-sha256_tail_T_and_xmss_shani
+
+/* ============================================================================
+ * 18. Fused WOTS tail + T_sf + FXMSS in ONE uninterrupted SHA-NI call!
+ *     void sha256_tail_T_and_fxmss_shani(const uint32_t r4_shani[20], // rdi
+ *                                        uint8_t *t_buf,              // rsi
+ *                                        uint8_t *tail_sorted,        // rdx
+ *                                        uint32_t h_d_ntail,          // ecx
+ *                                        uint64_t leaf_index,         // r8
+ *                                        const uint8_t *auth_path,    // r9
+ *                                        uint8_t out_root[16])        // [rsp+8]
+ * ============================================================================ */
+.globl sha256_tail_T_and_fxmss_shani
+.type sha256_tail_T_and_fxmss_shani, @function
+.p2align 5
+sha256_tail_T_and_fxmss_shani:
+    movl        %ecx, %eax
+    shrl        $24, %eax               /* n_tail */
+    testl       %eax, %eax
+    jz          .Lttf_no_tail
+
+    movq        8(%rsp), %r10           /* out_root (save before pushes!) */
+    pushq       %rbx
+    pushq       %r12
+    pushq       %r13
+    pushq       %r14
+    subq        $40, %rsp               /* 0: auth_path, 8: leaf_index, 16: out_root, 24: h_d */
+    movq        %r9, 0(%rsp)
+    movq        %r8, 8(%rsp)
+    movq        %r10, 16(%rsp)
+    andl        $0x00ffffff, %ecx
+    movl        %ecx, 24(%rsp)
+
+    movl        %eax, %ebx              /* n_tail */
+    movq        %rsi, %r12              /* t_buf */
+    movq        %rdx, %r13              /* tail_sorted */
+    movq        %rdi, %r14              /* r4_shani */
+    leaq        .Lsha256_k(%rip), %r8
+    movdqu      0(%r14), %xmm1          /* t_st0 = mid_st0 */
+    movdqu      16(%r14), %xmm2         /* t_st1 = mid_st1 */
+
+    call        .Ltail_and_t_core       /* returns eax = t_pos, xmm1/xmm2 LIVE! */
+
+    movdqu      0(%r14), %xmm14         /* mid_st0 */
+    movdqu      16(%r14), %xmm15        /* mid_st1 */
+    movdqa      .Lshuf_be32(%rip), %xmm11
+
+    movl        %eax, %esi
+    shll        $6, %esi
+    addq        %r12, %rsi              /* t_buf + t_pos*64 */
+    movl        $8, %edx
+    subl        %eax, %edx
+    movl        %edx, %eax              /* 8 - t_pos blocks before final block (0..8!) */
+
+    movq        0(%rsp), %r10           /* auth_path */
+    movq        8(%rsp), %r11           /* leaf_index */
+    movq        16(%rsp), %r9           /* out_root */
+    movl        24(%rsp), %edi          /* height | (depth << 8) */
+
+    addq        $40, %rsp
+    popq        %r14
+    popq        %r13
+    popq        %r12
+    popq        %rbx
+
+    testl       %eax, %eax
+    jz          .Ltfx_final_blk
+    jmp         .Ltfx_t_loop
+
+.p2align 4
+.Lttf_no_tail:
+    movq        %r9, %r10               /* auth_path */
+    movq        %r8, %r11               /* leaf_index */
+    movq        8(%rsp), %r9            /* out_root */
+    leaq        .Lsha256_k(%rip), %r8
+    movdqa      .Lshuf_be32(%rip), %xmm11
+    movdqu      0(%rdi), %xmm1
+    movdqu      16(%rdi), %xmm2
+    movdqa      %xmm1, %xmm14
+    movdqa      %xmm2, %xmm15
+    andl        $0x00ffffff, %ecx
+    movl        %ecx, %edi
+    movl        $8, %eax
+    jmp         .Ltfx_t_loop
+.size sha256_tail_T_and_fxmss_shani, .-sha256_tail_T_and_fxmss_shani
 
 .section .note.GNU-stack,"",@progbits
