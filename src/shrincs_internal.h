@@ -44,6 +44,12 @@
 #define ADRS_SF_FXMSS_TREE     18u
 #define ADRS_SF_WOTS_C_GRIND   22u
 
+/* ARM SHA-256 kernels. Call only after checking CPU support. */
+void shrincs_arm_wots(const uint32_t midstate[8], const uint8_t adrs[22], const uint8_t *indexes,
+                      uint32_t count, uint8_t *nodes, const uint32_t k[64]);
+void shrincs_arm_fxmss(const uint32_t midstate[8], uint8_t node[16], const uint8_t *auth,
+                       uint32_t depth, uint32_t height, uint64_t index, const uint32_t k[64]);
+
 /* Backend verify entrypoints */
 typedef int (*shrincs_verify_fn)(
     const uint8_t *message, size_t message_len,

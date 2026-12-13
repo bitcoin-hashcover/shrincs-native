@@ -274,6 +274,12 @@ static void wots_chains_finish(
     uint8_t adrs[22];
     _Static_assert(WOTS_C_CHAIN_LEN == WOTS_TW_CHAIN_LEN, "WOTS chain lengths must match");
     memcpy(pk, sig, count * 16u);
+#ifdef SHRINCS_ARM_SHA256
+    _Static_assert(WOTS_C_CHAIN_LEN == 16 && WOTS_TW_CHAIN_COUNT <= 256 &&
+                   WOTS_C_CHAIN_COUNT <= 256, "Arm WOTS address encoding");
+    pack_adrs(adrs, height, tree, type, leaf, 0, 0);
+    shrincs_arm_wots(midstate, adrs, indexes, count, pk, SHA256_K);
+#else
     for (uint32_t j = 0; j < WOTS_C_CHAIN_LEN - 1u; ++j) {
         for (uint32_t i = 0; i < count; ++i) {
             if (indexes[i] > j) continue;
@@ -281,6 +287,30 @@ static void wots_chains_finish(
             tweak_F(midstate, adrs, pk + i * 16u, pk + i * 16u);
         }
     }
+#endif
+}
+
+static void fxmss_root(
+    const uint32_t midstate[8], uint8_t node[16], const uint8_t *auth_path,
+    uint32_t leaf_depth, uint8_t leaf_height, uint64_t leaf_index
+) {
+#ifdef SHRINCS_ARM_SHA256
+    _Static_assert(ADRS_SF_FXMSS_TREE == 18, "Arm FXMSS address type");
+    shrincs_arm_fxmss(midstate, node, auth_path, leaf_depth, leaf_height, leaf_index, SHA256_K);
+#else
+    uint8_t adrs[22];
+    for (uint32_t level = 0; level < leaf_depth; ++level) {
+        uint64_t ancestor_index = (level < 64u) ? (leaf_index >> level) : 0ULL;
+        uint64_t parent_index = ancestor_index >> 1;
+        pack_adrs(adrs, (uint8_t)(leaf_height + level + 1u), parent_index, ADRS_SF_FXMSS_TREE, 0, 0, 0);
+        const uint8_t *sibling = auth_path + level * 16u;
+        if ((ancestor_index & 1ULL) == 0ULL) {
+            tweak_H(midstate, adrs, node, sibling, node);
+        } else {
+            tweak_H(midstate, adrs, sibling, node, node);
+        }
+    }
+#endif
 }
 
 /* Stateful path verification */
@@ -380,19 +410,7 @@ static int verify_stateful(
     pack_adrs(adrs, leaf_height, leaf_index, ADRS_SF_WOTS_C_PK, 0, 0, 0);
     tweak_T(midstate, adrs, wots_pk, WOTS_C_CHAINS_SIZE, node);
 
-    /* FXMSS Merkle path */
-    for (uint32_t level = 0; level < leaf_depth; ++level) {
-        uint64_t ancestor_index = (level < 64u) ? (leaf_index >> level) : 0ULL;
-        uint64_t parent_index = ancestor_index >> 1;
-        pack_adrs(adrs, (uint8_t)(leaf_height + level + 1u), parent_index, ADRS_SF_FXMSS_TREE, 0, 0, 0);
-        const uint8_t *sibling = auth_path + level * 16u;
-        if ((ancestor_index & 1ULL) == 0ULL) {
-            tweak_H(midstate, adrs, node, sibling, node);
-        } else {
-            tweak_H(midstate, adrs, sibling, node, node);
-        }
-    }
-
+    fxmss_root(midstate, node, auth_path, leaf_depth, leaf_height, leaf_index);
     return memcmp(node, sf_root, 16) == 0;
 }
 

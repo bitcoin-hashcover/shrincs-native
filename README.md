@@ -4,7 +4,9 @@ High-speed native x86-64 and ARM64 signature verifier for [SHRINCS](https://gith
 
 Verifies a first stateful SHRINCS signature (548 B) in **1.80 us** (**~555k sig/s**) and a stateless fallback signature (5,777 B) in **12.44 us** (**~80.4k sig/s**) on a single quiet Zen 5 core with AVX-512 and SHA-NI (`make bench`, same signature repeated). On the same quiet core, `libsecp256k1` BIP-340 Schnorr takes **21.8 us** (45.9k sig/s) and `jonasnick/shrincs-bench` takes **8.12 us** stateful / **52.63 us** stateless (~4.5x / ~4.2x slower).
 
-On an Apple M4, the ARM64 SHA-256 backend verifies a repeated first stateful signature in **3.75 µs** and a repeated stateless fallback in **24.45 µs**. These measurements use warm caches. See [ARM64 benchmarks](BENCHMARKS.md#arm64-on-apple-m4) for the method and a same-machine Schnorr comparison.
+On this Zen 5 core, only the AVX-512 backend verified stateless signatures faster than Schnorr. See the x86-64 tables below.
+
+On an Apple M4, the ARM64 SHA-256 backend verifies a repeated first stateful signature in **3.54 µs** and a repeated stateless fallback in **23.18 µs**. These measurements use warm caches. See [ARM64 benchmarks](BENCHMARKS.md#arm64-on-apple-m4) for the method and an earlier comparison of the intrinsics-only implementation with Schnorr.
 
 > Experimental research code targeting the `SHRINCS/shrincs-bip` draft specification. Unaudited; do not use in production.
 
@@ -47,7 +49,7 @@ Things to keep in mind:
 
 ## Architecture
 
-On ARM64, the build compiles [the shared C verifier](src/shrincs_generic.c) once with scalar SHA-256 and once with [Arm SHA-256 intrinsics](src/sha256_arm.h). Only the latter object needs the SHA-2 extension. Processing WOTS chains and FORS trees one level at a time lets the CPU overlap independent hashes.
+On ARM64, the build compiles [the shared C verifier](src/shrincs_generic.c) once with scalar SHA-256 and once with [Arm SHA-256 intrinsics](src/sha256_arm.h). The accelerated backend also uses [Arm assembly](src/asm/sha256_arm.S) for WOTS chains and the stateful FXMSS authentication path. It computes the first four SHA-256 rounds once per WOTS key and keeps the current FXMSS node in registers between levels. The scalar backend and CPU detection code remain independent of the SHA-2 extension.
 
 On Linux, `auto` checks `HWCAP_SHA2`. On Apple Silicon it checks `hw.optional.arm.FEAT_SHA256`. If the OS cannot confirm support, `auto` uses `scalar`. Requesting an unavailable backend explicitly returns `-1` from `shrincs_verify_with_backend()`.
 
@@ -70,7 +72,7 @@ make test    # 591 checks per supported backend, including auto
 make bench   # latency and throughput with repeated signatures
 ```
 
-On ARM64, check that automatic dispatch selected hardware SHA-256 and compare it with scalar C. On a CPU without SHA-256, use `scalar` as the expected backend.
+On ARM64 with SHA-256, `make test` also compares the assembly with scalar C across 4,096 WOTS and 4,096 FXMSS cases. To check that automatic dispatch selected hardware SHA-256 and compare it with scalar C, run the commands below. On a CPU without SHA-256, use `scalar` as the expected backend and skip the accelerated benchmark.
 
 ```sh
 ./build/test_verify tests/vectors.bin arm-sha256
