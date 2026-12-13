@@ -144,6 +144,12 @@ jobs:
           repository: SHRINCS/shrincs-bip
           ref: 9a04e765197b8699ba694a9e4be7e29d257aae34
           path: ref/shrincs-bip
+      # The reference repo commits only fingerprints of its official vectors.
+      - name: Generate the official vectors
+        working-directory: ref/shrincs-bip
+        run: |
+          python3 -m tools.gen_test_vectors
+          git diff --exit-code -- vectors
       - name: Regenerate vectors
         run: make vectors
       - name: Compare with committed vectors

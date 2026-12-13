@@ -69,7 +69,7 @@ Select a specific backend or core:
 ./build/bench_verify --backend shani  --core 2 --samples 200
 ```
 
-Test vectors (`tests/vectors.bin`) cover all 6 official `SHRINCS/shrincs-bip` vectors (fingerprint `d63891b6...`), edge cases (empty message, 255 B context, 4 KiB message, balanced trees, depth 255), and 570 negative tamper, truncation, oversize, and bounds tests. `make vectors` regenerates them from the reference implementation, which must first be cloned into `ref/shrincs-bip`.
+Test vectors (`tests/vectors.bin`) cover all 6 official `SHRINCS/shrincs-bip` vectors (fingerprint `d63891b6...`), edge cases (empty message, 255 B context, 4 KiB message, balanced trees, depth 255), and 570 negative tamper, truncation, oversize, and bounds tests. `make vectors` regenerates them from the reference implementation, which must first be cloned into `ref/shrincs-bip` and have its official vectors generated (`make vectors` in that directory).
 
 The test binary only exercises the backends the host CPU supports. To cover the others, run it under `qemu-user`; the non-AVX-512 paths pass under `-cpu Haswell` (`avx2`), `-cpu Denverton` (`shani` without AVX or BMI2) and `-cpu EPYC-Rome` (`shani`):
 
