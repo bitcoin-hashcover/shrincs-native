@@ -28,8 +28,10 @@ static void detect_cpu_caps(void) {
 
     int os_avx = 0;
     int os_avx512 = 0;
+    int popcnt = 0;
     if (max_leaf >= 1) {
         __cpuid(1, eax, ebx, ecx, edx);
+        popcnt = (ecx >> 23) & 1;
         int osxsave = (ecx >> 27) & 1;
         if (osxsave) {
             uint64_t xcr0 = read_xcr0();
@@ -40,7 +42,9 @@ static void detect_cpu_caps(void) {
 
     if (max_leaf >= 7) {
         __cpuid_count(7, 0, eax, ebx, ecx, edx);
+        int bmi1     = (ebx >> 3) & 1;
         int avx2     = (ebx >> 5) & 1;
+        int bmi2     = (ebx >> 8) & 1;
         int shani    = (ebx >> 29) & 1;
         int avx512f     = (ebx >> 16) & 1;
         int avx512dq    = (ebx >> 17) & 1;
@@ -48,9 +52,12 @@ static void detect_cpu_caps(void) {
         int avx512vl    = (ebx >> 31) & 1;
         int avx512vbmi2 = (ecx >> 6)  & 1;
 
-        g_caps.has_avx2   = os_avx && avx2;
+        /* The avx2 and avx512 objects are built with -mbmi -mbmi2 (and -mpopcnt), and
+         * sha256_avx512.S uses blsr, shlx and tzcnt, so both need BMI1/BMI2 as well. */
+        g_caps.has_avx2   = os_avx && avx2 && bmi1 && bmi2;
         g_caps.has_shani  = shani;
-        g_caps.has_avx512 = os_avx512 && avx512f && avx512dq && avx512bw && avx512vl && avx512vbmi2;
+        g_caps.has_avx512 = os_avx512 && avx512f && avx512dq && avx512bw && avx512vl && avx512vbmi2
+                            && bmi1 && bmi2 && popcnt;
     }
 
     if (g_caps.has_avx512 && g_caps.has_shani) {
