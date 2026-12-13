@@ -1,0 +1,150 @@
+# Hosted x86-64 runners are a mix of AMD (no AVX-512) and Intel machines, so the
+# native jobs cover whichever backends the runner happens to support. The
+# emulated jobs pin a CPU model and assert the backend that dispatch selects,
+# which gives every backend deterministic coverage.
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build (${{ matrix.cc }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc-13, gcc-14, clang-18]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Runner CPU
+        run: grep -m1 'model name' /proc/cpuinfo
+      - name: Build
+        run: make -j"$(nproc)" CC=${{ matrix.cc }} all
+      - name: Test
+        run: make CC=${{ matrix.cc }} test
+      - name: Benchmark smoke run
+        run: ./build/bench_verify --vectors tests/vectors.bin --core 0 --samples 5
+      - name: Stack must not be executable
+        run: |
+          readelf -lW build/test_verify | tee /dev/stderr \
+            | grep -E 'GNU_STACK.* RW +0x' >/dev/null
+
+  sanitizers:
+    name: asan+ubsan (${{ matrix.cc }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc-14, clang-18]
+    env:
+      EXTRA_CFLAGS: >-
+        -O1 -g -fno-omit-frame-pointer
+        -fsanitize=address,undefined -fno-sanitize-recover=all
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build
+        run: make -j"$(nproc)" CC=${{ matrix.cc }} all
+      - name: Test
+        run: make CC=${{ matrix.cc }} test
+
+  # Backends below AVX-512, each on a CPU model that lacks the features of the
+  # next one up. Denverton has SHA-NI without AVX or BMI2.
+  qemu:
+    name: qemu ${{ matrix.cpu }} (${{ matrix.backend }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { cpu: Nehalem, backend: scalar }
+          - { cpu: Haswell, backend: avx2 }
+          - { cpu: Denverton, backend: shani }
+          - { cpu: EPYC-Rome, backend: shani }
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install qemu-user
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user
+      - name: Build
+        run: make -j"$(nproc)" all
+      - name: Test under emulation
+        run: |
+          qemu-x86_64 -cpu ${{ matrix.cpu }} ./build/test_verify tests/vectors.bin \
+            | tee test.log
+          grep -F 'auto backend: ${{ matrix.backend }})' test.log
+
+  # QEMU does not emulate AVX-512, so the avx512+shani backend runs under
+  # Intel SDE. Skylake-X has AVX-512 without VBMI2 or SHA-NI and must fall
+  # back to avx2.
+  sde:
+    name: sde ${{ matrix.chip }} (${{ matrix.backend }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { chip: icl, backend: avx512+shani }
+          - { chip: skx, backend: avx2 }
+    env:
+      SDE_NAME: sde-external-9.58.0-2025-06-16-lin
+      SDE_URL: https://downloadmirror.intel.com/859732/sde-external-9.58.0-2025-06-16-lin.tar.xz
+      SDE_SHA256: f849acecad4c9b108259c643b2688fd65c35723cd23368abe5dd64b917cc18c0
+    steps:
+      - uses: actions/checkout@v5
+      - name: Cache Intel SDE
+        id: sde-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/sde
+          key: ${{ env.SDE_NAME }}
+      - name: Download Intel SDE
+        if: steps.sde-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -sSfL --retry 3 -o sde.tar.xz "$SDE_URL"
+          echo "$SDE_SHA256  sde.tar.xz" | sha256sum -c -
+          mkdir -p ~/sde
+          tar -xf sde.tar.xz -C ~/sde
+          rm sde.tar.xz
+      - name: Allow SDE to trace its child
+        run: echo 0 | sudo tee /proc/sys/kernel/yama/ptrace_scope
+      - name: Build
+        run: make -j"$(nproc)" all
+      - name: Test under emulation
+        run: |
+          ~/sde/"$SDE_NAME"/sde64 -${{ matrix.chip }} -- \
+            ./build/test_verify tests/vectors.bin | tee test.log
+          grep -F 'auto backend: ${{ matrix.backend }})' test.log
+
+  # The committed vectors must be exactly what the reference implementation
+  # produces.
+  vectors:
+    name: vectors match reference
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: SHRINCS/shrincs-bip
+          ref: 9a04e765197b8699ba694a9e4be7e29d257aae34
+          path: ref/shrincs-bip
+      - name: Regenerate vectors
+        run: make vectors
+      - name: Compare with committed vectors
+        run: git diff --exit-code --stat -- tests/vectors.bin

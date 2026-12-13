@@ -184,6 +184,14 @@ static inline uint64_t pack_adrs_w01(uint8_t layer, uint64_t tree_index) {
     return ((uint64_t)w1 << 32) | (uint64_t)w0;
 }
 
+/* noclone and optimize() are GCC-only; Clang needs neither. */
+#if defined(__clang__)
+#define SHRINCS_NOCLONE __attribute__((noinline))
+#else
+#define SHRINCS_NOCLONE \
+    __attribute__((noinline, noclone, optimize("no-tree-loop-distribute-patterns")))
+#endif
+
 static inline uint64_t pack_adrs_w23(uint64_t tree_index, uint8_t type, uint32_t keypair) {
     uint32_t w2 = ((uint32_t)(tree_index & 0xffu) << 24) | ((uint32_t)type << 16) | (keypair >> 16);
     uint32_t w3 = keypair << 16;
@@ -194,7 +202,7 @@ static inline uint64_t pack_adrs_w23(uint64_t tree_index, uint8_t type, uint32_t
  * Runs AVX-512 WOTS chains into t_buf + 22, then hides ALL SHA-NI tail hashes
  * inside the idle 50% SHA-NI pipeline of T_sf / T_sl prefix blocks!
  * Returns t_pos (number of T blocks already compressed into t_st[0..7]). */
-static __attribute__((noinline, noclone, optimize("no-tree-loop-distribute-patterns"))) uint32_t avx512_run_wots_and_t_prefix(
+static SHRINCS_NOCLONE uint32_t avx512_run_wots_and_t_prefix(
     const uint32_t mid_pair[16],
     uint64_t adrs_w01,
     uint64_t adrs_w23,

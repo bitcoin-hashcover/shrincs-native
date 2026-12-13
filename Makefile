@@ -1,11 +1,16 @@
 CC ?= gcc
-CFLAGS := -O3 -Wall -Wextra -Werror -std=c11 -Iinclude -Isrc -fomit-frame-pointer
+# EXTRA_CFLAGS is appended to every compile and link, e.g. for sanitizers.
+EXTRA_CFLAGS ?=
+CFLAGS := -O3 -Wall -Wextra -Werror -std=c11 -Iinclude -Isrc -fomit-frame-pointer $(EXTRA_CFLAGS)
 ASFLAGS := -Isrc
 
 SRCS_C := src/shrincs_dispatch.c src/shrincs_scalar.c src/shrincs_avx2.c src/shrincs_shani.c src/shrincs_avx512.c
 SRCS_S := src/asm/sha256_avx2.S src/asm/sha256_shani.S src/asm/sha256_avx512.S
 
 OBJS := $(SRCS_C:.c=.o) $(SRCS_S:.S=.o)
+
+# -mtune=znver5 needs GCC 14 / Clang 19; older compilers build without it.
+TUNE_AVX512 := $(shell $(CC) -mtune=znver5 -E -x c /dev/null >/dev/null 2>&1 && echo -mtune=znver5)
 
 .PHONY: all vectors test bench clean
 
@@ -31,7 +36,7 @@ src/shrincs_shani.o: src/shrincs_shani.c include/shrincs_verify.h src/shrincs_in
 	$(CC) $(CFLAGS) -msha -msse4.2 -c $< -o $@
 
 src/shrincs_avx512.o: src/shrincs_avx512.c include/shrincs_verify.h src/shrincs_internal.h
-	$(CC) $(CFLAGS) -msse4.2 -mbmi -mbmi2 -mpopcnt -mtune=znver5 -c $< -o $@
+	$(CC) $(CFLAGS) -msse4.2 -mbmi -mbmi2 -mpopcnt $(TUNE_AVX512) -c $< -o $@
 
 %.o: %.c include/shrincs_verify.h src/shrincs_internal.h
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -39,15 +44,14 @@ src/shrincs_avx512.o: src/shrincs_avx512.c include/shrincs_verify.h src/shrincs_
 %.o: %.S
 	$(CC) $(ASFLAGS) -c $< -o $@
 
-tests/vectors.bin: tests/gen_vectors.py
+# tests/vectors.bin is committed; regenerating needs ref/shrincs-bip (see README).
+vectors:
 	python3 tests/gen_vectors.py
 
-vectors: tests/vectors.bin
-
-test: build/test_verify tests/vectors.bin
+test: build/test_verify
 	./build/test_verify tests/vectors.bin
 
-bench: build/bench_verify tests/vectors.bin
+bench: build/bench_verify
 	./build/bench_verify --vectors tests/vectors.bin
 
 clean:

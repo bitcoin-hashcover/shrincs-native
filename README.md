@@ -77,6 +77,22 @@ The test binary only exercises the backends the host CPU supports. To cover the 
 qemu-x86_64 -cpu Haswell ./build/test_verify tests/vectors.bin
 ```
 
+Builds with GCC 13+ and Clang 18+. `EXTRA_CFLAGS` is appended to every compile, e.g. `make EXTRA_CFLAGS="-O1 -g -fsanitize=address,undefined" test`.
+
+### Continuous integration
+
+`.github/workflows/ci.yml` runs on every push to `master` and on pull requests:
+
+| Job | What it checks |
+|---|---|
+| `build` | `make all`, `make test` and a benchmark smoke run with GCC 13, GCC 14 and Clang 18; non-executable stack |
+| `asan+ubsan` | the test suite under AddressSanitizer and UBSan (GCC 14, Clang 18) |
+| `qemu` | the test suite on emulated Nehalem (`scalar`), Haswell (`avx2`), Denverton and EPYC-Rome (`shani`), asserting the backend dispatch picks |
+| `sde` | the test suite under Intel SDE on Ice Lake (`avx512+shani`) and Skylake-X (AVX-512 without VBMI2 or SHA-NI, must fall back to `avx2`) |
+| `vectors` | `make vectors` against a pinned `SHRINCS/shrincs-bip` commit reproduces the committed `tests/vectors.bin` byte for byte |
+
+Hosted runners do not all have AVX-512, so the `sde` job is what guarantees coverage of the fastest backend.
+
 ## C API
 
 ```c
