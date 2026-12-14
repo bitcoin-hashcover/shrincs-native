@@ -10,29 +10,50 @@ On this Zen 5 core, only the AVX-512 backend verifies stateless signatures faste
 
 ## Benchmarks
 
-Unless noted otherwise, all rows below were compiled from source and measured on the same pinned quiet **AMD Ryzen 9 9950X3D2 (Zen 5) Core 2** (`< 3.5%` host CPU busy, GCC 14.2.0, `CLOCK_MONOTONIC_RAW`, 200 samples per vector for `shrincs-native`). Multipliers (`×`) show how many times faster `shrincs-native` (`avx512+shani`) is than each same-CPU row (`row / 1.73 us` stateful, `row / 11.98 us` stateless). See [BENCHMARKS.md](BENCHMARKS.md) for all counter sizes (`q=0..255`), Apple M4 tables, methodology, and optimization history.
+Unless noted otherwise, all rows below were compiled from source and measured on the same pinned quiet **AMD Ryzen 9 9950X3D2 (Zen 5) Core 2** (`< 3.5%` host CPU busy, GCC 14.2.0, `CLOCK_MONOTONIC_RAW`, 200 samples per vector for `shrincs-native`). Multipliers (`vs avx512+shani`) show how many times faster `shrincs-native` (`avx512+shani`) is than each same-CPU row (`row / 11.98 us` stateless, `row / 1.73 us` stateful). See [BENCHMARKS.md](BENCHMARKS.md) for all counter sizes (`q=0..255`), Apple M4 tables, methodology, and optimization history.
 
-| Implementation | Backend / HW | Stateful q=0 (548 B) | Stateful × | Stateless (5,777 B) | Stateless × | Notes |
-|---|---|---:|---:|---:|---:|---|
-| **`shrincs-native` (`avx512+shani`)** | 16-way AVX-512 + SHA-NI ASM | **1.73 us** (578k/s) | **1.00x** | **11.98 us** (83.5k/s) | **1.00x** | `make bench` median (`p10`: 1.73 / 11.96 us) |
-| **`shrincs-native` (`shani`)** | 2-way SHA-NI ASM (no AVX) | 4.30 us (233k/s) | 2.49x | 28.50 us (35.1k/s) | 2.38x | 1.89x / 1.85x faster than `jonasnick` 8-lane |
-| **`shrincs-native` (`avx2`)** | 8-way AVX2 ASM (no SHA-NI) | 8.10 us (123k/s) | 4.69x | 54.70 us (18.3k/s) | 4.57x | matches `jonasnick` 8-lane without SHA-NI |
-| [`jonasnick/shrincs-bench`](https://github.com/jonasnick/shrincs-bench) | 8-lane C++ + Bitcoin Core SHA-NI | 8.12 us (123k/s) | **4.70x** | 52.63 us (19.0k/s) | **4.39x** | distinct sigs, `g++ -O2 -march=native`, older draft |
-| [`jonasnick/shrincs-bench`](https://github.com/jonasnick/shrincs-bench) | 1-way Bitcoin Core SHA-NI | 10.99 us (91k/s) | **6.36x** | 67.49 us (14.8k/s) | **5.64x** | as above |
-| `bitcoin-core/secp256k1` (`bench`) | x86-64 ASM (`schnorrsig_verify`) | 21.8 us (45.9k/s) | **12.6x** | 21.8 us (45.9k/s) | **1.82x** | 64 B sig; same op compared against both types |
-| `bitcoin-core/secp256k1` (`bench`) | x86-64 ASM (`ecdsa_verify`) | 21.5 us (46.5k/s) | **12.4x** | 21.5 us (46.5k/s) | **1.80x** | 71-72 B sig; same op, no batch verification |
-| [`21Fruits/shrincs-c`](https://github.com/21Fruits/shrincs-c) | Portable C (`-O3 -march=native`) | 38.86 us (25.7k/s) | **22.5x** | 254.92 us (3.9k/s) | **21.3x** | on par with our `scalar` backend |
-| **`shrincs-native` (`scalar`)** | Portable C11 | 39.12 us (25.6k/s) | 22.6x | 255.68 us (3.9k/s) | 21.3x | reference portable backend |
-| [`SHRINCS/libshrincs`](https://github.com/SHRINCS/libshrincs) | Rocq/VST verified C (`-O3 -march=native`) | 69.43 us (14.4k/s) | -- | N/A | -- | WOTS+C leaf only, not a full verification |
-| **`shrincs-native` (`arm-sha256`)** | ARMv8 SHA-256 ASM + intrinsics (Apple M4) | 3.54 us (283k/s) | -- | 23.18 us (43.1k/s) | -- | different CPU (unpinned macOS; M4 `scalar`: 35.5 / 243.3 us) |
-| [`AppliedPQC/shrincs-rs`](https://github.com/AppliedPQC/shrincs-rs) | Rust portable SHA-256 (Xeon vCPU) | ~180 us | -- | ~1,100 us | -- | different CPU (from their README, shared Xeon vCPU) |
+### Stateless (5,777 B)
 
-Things to keep in mind:
+| Implementation | Backend | Latency (Throughput) | vs `avx512+shani` |
+|---|---|---:|---:|
+| **`shrincs-native` (`avx512+shani`)** | 16-way AVX-512 + SHA-NI ASM | **11.98 us** (83.5k/s) | **1.00x** |
+| `bitcoin-core/secp256k1` (`ecdsa_verify`) [1] | x86-64 ASM (71-72 B) | 21.5 us (46.5k/s) | **1.80x** |
+| `bitcoin-core/secp256k1` (`schnorrsig_verify`) [1] | x86-64 ASM (64 B) | 21.8 us (45.9k/s) | **1.82x** |
+| **`shrincs-native` (`shani`)** | 2-way SHA-NI ASM (no AVX) | 28.50 us (35.1k/s) | 2.38x |
+| [`jonasnick/shrincs-bench`](https://github.com/jonasnick/shrincs-bench) [2] | 8-lane C++ + SHA-NI | 52.63 us (19.0k/s) | **4.39x** |
+| **`shrincs-native` (`avx2`)** | 8-way AVX2 ASM (no SHA-NI) | 54.70 us (18.3k/s) | 4.57x |
+| [`jonasnick/shrincs-bench`](https://github.com/jonasnick/shrincs-bench) [2] | 1-way C++ + SHA-NI | 67.49 us (14.8k/s) | **5.64x** |
+| [`21Fruits/shrincs-c`](https://github.com/21Fruits/shrincs-c) | Portable C (`-O3 -march=native`) | 254.92 us (3.9k/s) | **21.3x** |
+| **`shrincs-native` (`scalar`)** | Portable C11 | 255.68 us (3.9k/s) | 21.3x |
+| **`shrincs-native` (`arm-sha256`)** [3] | ARMv8 SHA-256 (Apple M4) | 23.18 us (43.1k/s) | -- |
+| [`AppliedPQC/shrincs-rs`](https://github.com/AppliedPQC/shrincs-rs) [4] | Rust portable (Xeon vCPU) | ~1,100 us | -- |
 
-- Workloads are not strictly identical across projects: `jonasnick/shrincs-bench` rotates 16-64 distinct signatures from an earlier draft revision, while `shrincs-native`, `21Fruits/shrincs-c`, `libshrincs`, and `libsecp256k1`'s `bench` repeat a single vector (warm caches/branch history; distinct signatures are roughly 5-10% slower).
-- Comparisons against Schnorr/ECDSA are raw verifications per second, not per byte. A SHRINCS signature is 8.6x (548 B) to 90x (5,777 B) larger than a 64 B BIP-340 Schnorr signature.
-- Stateful cost grows with the signature counter `q`: for `avx512+shani`, `sf_bxmss_d5` (612 B) takes **1.93 us** (519k/s), `sf_uxmss_q100` (2,155 B) takes **4.11 us** (243k/s), and `sf_uxmss_q255` (4,619 B) takes **7.82 us** (128k/s).
-- `libsecp256k1` `schnorrsig_verify` is timed without x-only pubkey parsing (+1.2 us) and without batch verification.
+### Stateful (`q=0`, 548 B)
+
+| Implementation | Backend | Latency (Throughput) | vs `avx512+shani` |
+|---|---|---:|---:|
+| **`shrincs-native` (`avx512+shani`)** | 16-way AVX-512 + SHA-NI ASM | **1.73 us** (578k/s) | **1.00x** |
+| **`shrincs-native` (`shani`)** | 2-way SHA-NI ASM (no AVX) | 4.30 us (233k/s) | 2.49x |
+| **`shrincs-native` (`avx2`)** | 8-way AVX2 ASM (no SHA-NI) | 8.10 us (123k/s) | 4.69x |
+| [`jonasnick/shrincs-bench`](https://github.com/jonasnick/shrincs-bench) [2] | 8-lane C++ + SHA-NI | 8.12 us (123k/s) | **4.70x** |
+| [`jonasnick/shrincs-bench`](https://github.com/jonasnick/shrincs-bench) [2] | 1-way C++ + SHA-NI | 10.99 us (91k/s) | **6.36x** |
+| `bitcoin-core/secp256k1` (`ecdsa_verify`) [1] | x86-64 ASM (71-72 B) | 21.5 us (46.5k/s) | **12.4x** |
+| `bitcoin-core/secp256k1` (`schnorrsig_verify`) [1] | x86-64 ASM (64 B) | 21.8 us (45.9k/s) | **12.6x** |
+| [`21Fruits/shrincs-c`](https://github.com/21Fruits/shrincs-c) | Portable C (`-O3 -march=native`) | 38.86 us (25.7k/s) | **22.5x** |
+| **`shrincs-native` (`scalar`)** | Portable C11 | 39.12 us (25.6k/s) | 22.6x |
+| [`SHRINCS/libshrincs`](https://github.com/SHRINCS/libshrincs) [5] | Rocq/VST verified C | 69.43 us (14.4k/s) | -- |
+| **`shrincs-native` (`arm-sha256`)** [3] | ARMv8 SHA-256 (Apple M4) | 3.54 us (283k/s) | -- |
+| [`AppliedPQC/shrincs-rs`](https://github.com/AppliedPQC/shrincs-rs) [4] | Rust portable (Xeon vCPU) | ~180 us | -- |
+
+Notes:
+
+1. `bitcoin-core/secp256k1` `bench`: raw verifications per second (SHRINCS signatures are 8.6x-90x larger than 64 B BIP-340 Schnorr), timed without x-only pubkey parsing (+1.2 us) and without batch verification.
+2. `jonasnick/shrincs-bench` (`g++ -O2 -march=native`) rotates 16-64 distinct signatures from an earlier draft revision; all other Zen 5 rows repeat a single vector (`make bench` `p10`: 11.96 / 1.73 us; distinct signatures are ~5-10% slower).
+3. Different CPU: Apple M4, unpinned macOS (M4 `scalar`: 243.3 us stateless / 35.5 us stateful). No cross-CPU multiplier shown.
+4. Different CPU: reported in the `AppliedPQC/shrincs-rs` README on a shared Xeon vCPU.
+5. `SHRINCS/libshrincs` (`-O3 -march=native`) verifies a WOTS+C leaf only, not a full SHRINCS signature (no stateless mode).
+
+Stateful cost grows with the signature counter `q`: for `avx512+shani`, `sf_bxmss_d5` (612 B) takes **1.93 us** (519k/s), `sf_uxmss_q100` (2,155 B) takes **4.11 us** (243k/s), and `sf_uxmss_q255` (4,619 B) takes **7.82 us** (128k/s).
 
 ## Architecture
 
