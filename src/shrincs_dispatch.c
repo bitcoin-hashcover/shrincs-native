@@ -1,28 +1,40 @@
 #include "shrincs_verify.h"
 #include "shrincs_internal.h"
+#include <stdatomic.h>
+
+#if defined(__x86_64__)
 #include <cpuid.h>
-#include <stdint.h>
+#elif defined(__aarch64__) && defined(__linux__)
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#elif defined(__aarch64__) && defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 
-typedef struct {
-    int initialized;
-    int has_avx2;
-    int has_shani;
-    int has_avx512;
-    shrincs_backend_t best;
-    shrincs_verify_fn best_fn;
-} cpu_caps_t;
+static const shrincs_verify_fn verifiers[SHRINCS_BACKEND_COUNT] = {
+    [SHRINCS_BACKEND_SCALAR] = shrincs_verify_scalar,
+#if defined(__x86_64__)
+    [SHRINCS_BACKEND_AVX2] = shrincs_verify_avx2,
+    [SHRINCS_BACKEND_SHANI] = shrincs_verify_shani,
+    [SHRINCS_BACKEND_AVX512_SHANI] = shrincs_verify_avx512_shani,
+#elif defined(__aarch64__)
+    [SHRINCS_BACKEND_ARM_SHA256] = shrincs_verify_arm_sha256,
+#endif
+};
 
-static cpu_caps_t g_caps = {0};
+#define BACKEND_BIT(b) (1u << (b))
 
+#if defined(__x86_64__)
 static uint64_t read_xcr0(void) {
     uint32_t eax, edx;
     __asm__ volatile("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0));
     return ((uint64_t)edx << 32) | eax;
 }
+#endif
 
-static void detect_cpu_caps(void) {
-    if (g_caps.initialized) return;
-
+static unsigned detect_backends(void) {
+    unsigned mask = BACKEND_BIT(SHRINCS_BACKEND_AUTO) | BACKEND_BIT(SHRINCS_BACKEND_SCALAR);
+#if defined(__x86_64__)
     unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
     unsigned int max_leaf = __get_cpuid_max(0, NULL);
 
@@ -54,43 +66,47 @@ static void detect_cpu_caps(void) {
 
         /* The avx2 and avx512 objects are built with -mbmi -mbmi2 (and -mpopcnt), and
          * sha256_avx512.S uses blsr, shlx and tzcnt, so both need BMI1/BMI2 as well. */
-        g_caps.has_avx2   = os_avx && avx2 && bmi1 && bmi2;
-        g_caps.has_shani  = shani;
-        g_caps.has_avx512 = os_avx512 && avx512f && avx512dq && avx512bw && avx512vl && avx512vbmi2
-                            && bmi1 && bmi2 && popcnt;
+        if (os_avx && avx2 && bmi1 && bmi2) mask |= BACKEND_BIT(SHRINCS_BACKEND_AVX2);
+        if (shani) mask |= BACKEND_BIT(SHRINCS_BACKEND_SHANI);
+        if (shani && os_avx512 && avx512f && avx512dq && avx512bw && avx512vl && avx512vbmi2
+            && bmi1 && bmi2 && popcnt)
+            mask |= BACKEND_BIT(SHRINCS_BACKEND_AVX512_SHANI);
     }
+#elif defined(__aarch64__) && defined(__linux__)
+    if (getauxval(AT_HWCAP) & HWCAP_SHA2)
+        mask |= BACKEND_BIT(SHRINCS_BACKEND_ARM_SHA256);
+#elif defined(__aarch64__) && defined(__APPLE__)
+    int sha256 = 0;
+    size_t len = sizeof(sha256);
+    if (sysctlbyname("hw.optional.arm.FEAT_SHA256", &sha256, &len, NULL, 0) == 0 && sha256)
+        mask |= BACKEND_BIT(SHRINCS_BACKEND_ARM_SHA256);
+#endif
+    return mask;
+}
 
-    if (g_caps.has_avx512 && g_caps.has_shani) {
-        g_caps.best = SHRINCS_BACKEND_AVX512_SHANI;
-        g_caps.best_fn = shrincs_verify_avx512_shani;
-    } else if (g_caps.has_shani) {
-        g_caps.best = SHRINCS_BACKEND_SHANI;
-        g_caps.best_fn = shrincs_verify_shani;
-    } else if (g_caps.has_avx2) {
-        g_caps.best = SHRINCS_BACKEND_AVX2;
-        g_caps.best_fn = shrincs_verify_avx2;
-    } else {
-        g_caps.best = SHRINCS_BACKEND_SCALAR;
-        g_caps.best_fn = shrincs_verify_scalar;
+static unsigned supported_backends(void) {
+    /* The mask is the entire cache. Concurrent first callers can compute it independently. */
+    static atomic_uint cached;
+    unsigned mask = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (!mask) {
+        mask = detect_backends();
+        atomic_store_explicit(&cached, mask, memory_order_relaxed);
     }
-    g_caps.initialized = 1;
+    return mask;
 }
 
 int shrincs_backend_supported(shrincs_backend_t backend) {
-    detect_cpu_caps();
-    switch (backend) {
-        case SHRINCS_BACKEND_AUTO:         return 1;
-        case SHRINCS_BACKEND_SCALAR:       return 1;
-        case SHRINCS_BACKEND_AVX2:         return g_caps.has_avx2;
-        case SHRINCS_BACKEND_SHANI:        return g_caps.has_shani;
-        case SHRINCS_BACKEND_AVX512_SHANI: return g_caps.has_avx512 && g_caps.has_shani;
-        default:                           return 0;
-    }
+    return (unsigned)backend < SHRINCS_BACKEND_COUNT &&
+           (supported_backends() & BACKEND_BIT(backend)) != 0;
 }
 
 shrincs_backend_t shrincs_active_backend(void) {
-    detect_cpu_caps();
-    return g_caps.best;
+    unsigned mask = supported_backends();
+    if (mask & BACKEND_BIT(SHRINCS_BACKEND_ARM_SHA256)) return SHRINCS_BACKEND_ARM_SHA256;
+    if (mask & BACKEND_BIT(SHRINCS_BACKEND_AVX512_SHANI)) return SHRINCS_BACKEND_AVX512_SHANI;
+    if (mask & BACKEND_BIT(SHRINCS_BACKEND_SHANI)) return SHRINCS_BACKEND_SHANI;
+    if (mask & BACKEND_BIT(SHRINCS_BACKEND_AVX2)) return SHRINCS_BACKEND_AVX2;
+    return SHRINCS_BACKEND_SCALAR;
 }
 
 const char *shrincs_backend_name(shrincs_backend_t backend) {
@@ -100,6 +116,7 @@ const char *shrincs_backend_name(shrincs_backend_t backend) {
         case SHRINCS_BACKEND_AVX2:         return "avx2";
         case SHRINCS_BACKEND_SHANI:        return "shani";
         case SHRINCS_BACKEND_AVX512_SHANI: return "avx512+shani";
+        case SHRINCS_BACKEND_ARM_SHA256:   return "arm-sha256";
         default:                           return "unknown";
     }
 }
@@ -110,8 +127,7 @@ int shrincs_verify(
     const uint8_t *ctx, size_t ctx_len,
     const uint8_t *pubkey, size_t pubkey_len
 ) {
-    detect_cpu_caps();
-    return g_caps.best_fn(message, message_len, signature, signature_len, ctx, ctx_len, pubkey, pubkey_len);
+    return verifiers[shrincs_active_backend()](message, message_len, signature, signature_len, ctx, ctx_len, pubkey, pubkey_len);
 }
 
 int shrincs_verify_with_backend(
@@ -121,23 +137,7 @@ int shrincs_verify_with_backend(
     const uint8_t *ctx, size_t ctx_len,
     const uint8_t *pubkey, size_t pubkey_len
 ) {
-    detect_cpu_caps();
-    if (backend == SHRINCS_BACKEND_AUTO) {
-        return g_caps.best_fn(message, message_len, signature, signature_len, ctx, ctx_len, pubkey, pubkey_len);
-    }
-    if (!shrincs_backend_supported(backend)) {
-        return -1;
-    }
-    switch (backend) {
-        case SHRINCS_BACKEND_SCALAR:
-            return shrincs_verify_scalar(message, message_len, signature, signature_len, ctx, ctx_len, pubkey, pubkey_len);
-        case SHRINCS_BACKEND_AVX2:
-            return shrincs_verify_avx2(message, message_len, signature, signature_len, ctx, ctx_len, pubkey, pubkey_len);
-        case SHRINCS_BACKEND_SHANI:
-            return shrincs_verify_shani(message, message_len, signature, signature_len, ctx, ctx_len, pubkey, pubkey_len);
-        case SHRINCS_BACKEND_AVX512_SHANI:
-            return shrincs_verify_avx512_shani(message, message_len, signature, signature_len, ctx, ctx_len, pubkey, pubkey_len);
-        default:
-            return -1;
-    }
+    if (backend == SHRINCS_BACKEND_AUTO) backend = shrincs_active_backend();
+    else if (!shrincs_backend_supported(backend)) return -1;
+    return verifiers[backend](message, message_len, signature, signature_len, ctx, ctx_len, pubkey, pubkey_len);
 }

@@ -3,13 +3,6 @@
 #include <string.h>
 
 /* Portable big-endian helpers */
-static inline uint32_t load_be32(const uint8_t *p) {
-    return ((uint32_t)p[0] << 24) |
-           ((uint32_t)p[1] << 16) |
-           ((uint32_t)p[2] << 8)  |
-           ((uint32_t)p[3]);
-}
-
 static inline void store_be32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v >> 24);
     p[1] = (uint8_t)(v >> 16);
@@ -26,10 +19,6 @@ static inline void store_be64(uint8_t *p, uint64_t v) {
     p[5] = (uint8_t)(v >> 16);
     p[6] = (uint8_t)(v >> 8);
     p[7] = (uint8_t)(v);
-}
-
-static inline uint32_t rotr32(uint32_t x, unsigned int n) {
-    return (x >> n) | (x << (32u - n));
 }
 
 /* Standard SHA-256 constants */
@@ -63,7 +52,26 @@ typedef struct {
     uint8_t buf[64];
 } sha256_ctx_t;
 
-static void sha256_compress_scalar(uint32_t state[8], const uint8_t block[64]) {
+/* Build the same verifier twice on Arm so only the accelerated object
+ * requires SHA-256 instructions and both compression functions can inline. */
+#ifdef SHRINCS_ARM_SHA256
+#include "sha256_arm.h"
+#define VERIFY_ENTRY shrincs_verify_arm_sha256
+#else
+#define VERIFY_ENTRY shrincs_verify_scalar
+
+static inline uint32_t load_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) |
+           ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8)  |
+           ((uint32_t)p[3]);
+}
+
+static inline uint32_t rotr32(uint32_t x, unsigned int n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+static void sha256_compress(uint32_t state[8], const uint8_t block[64]) {
     uint32_t w[64];
     for (int i = 0; i < 16; ++i) {
         w[i] = load_be32(block + i * 4);
@@ -93,6 +101,8 @@ static void sha256_compress_scalar(uint32_t state[8], const uint8_t block[64]) {
     state[4] += e; state[5] += f; state[6] += g; state[7] += h;
 }
 
+#endif
+
 static void sha256_init(sha256_ctx_t *ctx) {
     memcpy(ctx->state, SHA256_IV, sizeof(SHA256_IV));
     ctx->count = 0;
@@ -109,13 +119,13 @@ static void sha256_update(sha256_ctx_t *ctx, const uint8_t *data, size_t len) {
             return;
         }
         memcpy(ctx->buf + idx, data, take);
-        sha256_compress_scalar(ctx->state, ctx->buf);
+        sha256_compress(ctx->state, ctx->buf);
         data += take;
         len -= take;
     }
 
     while (len >= 64u) {
-        sha256_compress_scalar(ctx->state, data);
+        sha256_compress(ctx->state, data);
         data += 64u;
         len -= 64u;
     }
@@ -132,12 +142,12 @@ static void sha256_final(sha256_ctx_t *ctx, uint8_t out[32]) {
     ctx->buf[idx++] = 0x80u;
     if (idx > 56u) {
         memset(ctx->buf + idx, 0, 64u - idx);
-        sha256_compress_scalar(ctx->state, ctx->buf);
+        sha256_compress(ctx->state, ctx->buf);
         idx = 0;
     }
     memset(ctx->buf + idx, 0, 56u - idx);
     store_be64(ctx->buf + 56u, bit_len);
-    sha256_compress_scalar(ctx->state, ctx->buf);
+    sha256_compress(ctx->state, ctx->buf);
 
     for (int i = 0; i < 8; ++i) {
         store_be32(out + i * 4, ctx->state[i]);
@@ -154,7 +164,7 @@ static void compute_pk_seed_midstate(uint32_t midstate[8], const uint8_t pk_seed
     memcpy(block, pk_seed, 16);
     memset(block + 16, 0, 48);
     memcpy(midstate, SHA256_IV, 32);
-    sha256_compress_scalar(midstate, block);
+    sha256_compress(midstate, block);
 }
 
 static void pack_adrs(
@@ -185,7 +195,7 @@ static void tweak_F(const uint32_t midstate[8], const uint8_t adrs[22], const ui
 
     uint32_t st[8];
     memcpy(st, midstate, 32);
-    sha256_compress_scalar(st, block);
+    sha256_compress(st, block);
     for (int i = 0; i < 4; ++i) store_be32(out + i * 4, st[i]);
 }
 
@@ -207,7 +217,7 @@ static void tweak_H(
 
     uint32_t st[8];
     memcpy(st, midstate, 32);
-    sha256_compress_scalar(st, block);
+    sha256_compress(st, block);
     for (int i = 0; i < 4; ++i) store_be32(out + i * 4, st[i]);
 }
 
@@ -251,12 +261,60 @@ static void tweak_H_grind(
 
     uint32_t st[8];
     memcpy(st, midstate, 32);
-    sha256_compress_scalar(st, block);
+    sha256_compress(st, block);
     for (int i = 0; i < 4; ++i) store_be32(out + i * 4, st[i]);
 }
 
+/* Advance all independent chains at a given step before reusing their
+ * outputs. Chains that start at the final step need only the initial copy. */
+static void wots_chains_finish(
+    const uint32_t midstate[8], uint8_t height, uint64_t tree, uint8_t type, uint32_t leaf,
+    const uint8_t *indexes, uint32_t count, const uint8_t *sig, uint8_t *pk
+) {
+    uint8_t adrs[22];
+    _Static_assert(WOTS_C_CHAIN_LEN == WOTS_TW_CHAIN_LEN, "WOTS chain lengths must match");
+    memcpy(pk, sig, count * 16u);
+#ifdef SHRINCS_ARM_SHA256
+    _Static_assert(WOTS_C_CHAIN_LEN == 16 && WOTS_TW_CHAIN_COUNT <= 256 &&
+                   WOTS_C_CHAIN_COUNT <= 256, "Arm WOTS address encoding");
+    pack_adrs(adrs, height, tree, type, leaf, 0, 0);
+    shrincs_arm_wots(midstate, adrs, indexes, count, pk, SHA256_K);
+#else
+    for (uint32_t j = 0; j < WOTS_C_CHAIN_LEN - 1u; ++j) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (indexes[i] > j) continue;
+            pack_adrs(adrs, height, tree, type, leaf, i, j);
+            tweak_F(midstate, adrs, pk + i * 16u, pk + i * 16u);
+        }
+    }
+#endif
+}
+
+static void fxmss_root(
+    const uint32_t midstate[8], uint8_t node[16], const uint8_t *auth_path,
+    uint32_t leaf_depth, uint8_t leaf_height, uint64_t leaf_index
+) {
+#ifdef SHRINCS_ARM_SHA256
+    _Static_assert(ADRS_SF_FXMSS_TREE == 18, "Arm FXMSS address type");
+    shrincs_arm_fxmss(midstate, node, auth_path, leaf_depth, leaf_height, leaf_index, SHA256_K);
+#else
+    uint8_t adrs[22];
+    for (uint32_t level = 0; level < leaf_depth; ++level) {
+        uint64_t ancestor_index = (level < 64u) ? (leaf_index >> level) : 0ULL;
+        uint64_t parent_index = ancestor_index >> 1;
+        pack_adrs(adrs, (uint8_t)(leaf_height + level + 1u), parent_index, ADRS_SF_FXMSS_TREE, 0, 0, 0);
+        const uint8_t *sibling = auth_path + level * 16u;
+        if ((ancestor_index & 1ULL) == 0ULL) {
+            tweak_H(midstate, adrs, node, sibling, node);
+        } else {
+            tweak_H(midstate, adrs, sibling, node, node);
+        }
+    }
+#endif
+}
+
 /* Stateful path verification */
-static int verify_stateful_scalar(
+static int verify_stateful(
     const uint8_t *message, size_t message_len,
     const uint8_t *signature, size_t signature_len,
     const uint8_t *ctx, size_t ctx_len,
@@ -344,39 +402,20 @@ static int verify_stateful_scalar(
     /* WOTS+C chains */
     uint8_t wots_pk[WOTS_C_CHAINS_SIZE];
     uint8_t adrs[22];
-    for (uint32_t i = 0; i < WOTS_C_CHAIN_COUNT; ++i) {
-        uint8_t node[16];
-        memcpy(node, wots_chains + i * 16u, 16);
-        for (uint32_t j = indexes[i]; j < WOTS_C_CHAIN_LEN - 1u; ++j) {
-            pack_adrs(adrs, leaf_height, leaf_index, ADRS_SF_WOTS_C_HASH, 0, i, j);
-            tweak_F(midstate, adrs, node, node);
-        }
-        memcpy(wots_pk + i * 16u, node, 16);
-    }
+    wots_chains_finish(midstate, leaf_height, leaf_index, ADRS_SF_WOTS_C_HASH, 0,
+                       indexes, WOTS_C_CHAIN_COUNT, wots_chains, wots_pk);
 
     /* T_sf */
     uint8_t node[16];
     pack_adrs(adrs, leaf_height, leaf_index, ADRS_SF_WOTS_C_PK, 0, 0, 0);
     tweak_T(midstate, adrs, wots_pk, WOTS_C_CHAINS_SIZE, node);
 
-    /* FXMSS Merkle path */
-    for (uint32_t level = 0; level < leaf_depth; ++level) {
-        uint64_t ancestor_index = (level < 64u) ? (leaf_index >> level) : 0ULL;
-        uint64_t parent_index = ancestor_index >> 1;
-        pack_adrs(adrs, (uint8_t)(leaf_height + level + 1u), parent_index, ADRS_SF_FXMSS_TREE, 0, 0, 0);
-        const uint8_t *sibling = auth_path + level * 16u;
-        if ((ancestor_index & 1ULL) == 0ULL) {
-            tweak_H(midstate, adrs, node, sibling, node);
-        } else {
-            tweak_H(midstate, adrs, sibling, node, node);
-        }
-    }
-
+    fxmss_root(midstate, node, auth_path, leaf_depth, leaf_height, leaf_index);
     return memcmp(node, sf_root, 16) == 0;
 }
 
 /* Stateless SLH-DSA fallback verification */
-static int verify_stateless_scalar(
+static int verify_stateless(
     const uint8_t *message, size_t message_len,
     const uint8_t *signature, size_t signature_len,
     const uint8_t *ctx, size_t ctx_len,
@@ -450,27 +489,28 @@ static int verify_stateless_scalar(
     uint32_t midstate[8];
     compute_pk_seed_midstate(midstate, pk_seed);
 
-    /* FORS verification */
+    /* Process FORS one level at a time to overlap independent tree hashes. */
     uint8_t fors_roots[SPHX_FORS_COUNT * 16u];
     uint8_t adrs[22];
     for (uint32_t i = 0; i < SPHX_FORS_COUNT; ++i) {
         const uint8_t *tree_sig = fors_sig + i * 16u * (SPHX_FORS_HEIGHT + 1u);
-        uint32_t tidx = (i << SPHX_FORS_HEIGHT) + fors_indices[i];
-        uint8_t node[16];
-
-        pack_adrs(adrs, 0, tree_index, ADRS_SL_FORS_TREE, leaf_index, 0, tidx);
-        tweak_F(midstate, adrs, tree_sig, node);
-
-        for (uint32_t h = 0; h < SPHX_FORS_HEIGHT; ++h) {
+        fors_indices[i] += i << SPHX_FORS_HEIGHT; /* global leaf index */
+        pack_adrs(adrs, 0, tree_index, ADRS_SL_FORS_TREE, leaf_index, 0, fors_indices[i]);
+        tweak_F(midstate, adrs, tree_sig, fors_roots + i * 16u);
+    }
+    for (uint32_t h = 0; h < SPHX_FORS_HEIGHT; ++h) {
+        for (uint32_t i = 0; i < SPHX_FORS_COUNT; ++i) {
+            uint8_t *node = fors_roots + i * 16u;
+            const uint8_t *tree_sig = fors_sig + i * 16u * (SPHX_FORS_HEIGHT + 1u);
             const uint8_t *sibling = tree_sig + (h + 1u) * 16u;
-            pack_adrs(adrs, 0, tree_index, ADRS_SL_FORS_TREE, leaf_index, h + 1u, tidx >> (h + 1u));
-            if (((tidx >> h) & 1u) == 1u) {
+            uint32_t tidx = fors_indices[i] >> h;
+            pack_adrs(adrs, 0, tree_index, ADRS_SL_FORS_TREE, leaf_index, h + 1u, tidx >> 1);
+            if (tidx & 1u) {
                 tweak_H(midstate, adrs, sibling, node, node);
             } else {
                 tweak_H(midstate, adrs, node, sibling, node);
             }
         }
-        memcpy(fors_roots + i * 16u, node, 16);
     }
 
     uint8_t cur_msg[16];
@@ -500,15 +540,8 @@ static int verify_stateless_scalar(
 
         /* 35 WOTS-TW chains */
         uint8_t wots_pk[WOTS_TW_CHAINS_SIZE];
-        for (uint32_t i = 0; i < WOTS_TW_CHAIN_COUNT; ++i) {
-            uint8_t node[16];
-            memcpy(node, wots_sig + i * 16u, 16);
-            for (uint32_t j = indexes[i]; j < WOTS_TW_CHAIN_LEN - 1u; ++j) {
-                pack_adrs(adrs, (uint8_t)layer, tree_index, ADRS_SL_WOTS_TW_HASH, leaf_index, i, j);
-                tweak_F(midstate, adrs, node, node);
-            }
-            memcpy(wots_pk + i * 16u, node, 16);
-        }
+        wots_chains_finish(midstate, (uint8_t)layer, tree_index, ADRS_SL_WOTS_TW_HASH, leaf_index,
+                           indexes, WOTS_TW_CHAIN_COUNT, wots_sig, wots_pk);
 
         /* T_sl */
         uint8_t node[16];
@@ -534,7 +567,7 @@ static int verify_stateless_scalar(
     return memcmp(cur_msg, sl_root, 16) == 0;
 }
 
-int shrincs_verify_scalar(
+int VERIFY_ENTRY(
     const uint8_t *message, size_t message_len,
     const uint8_t *signature, size_t signature_len,
     const uint8_t *ctx, size_t ctx_len,
@@ -551,8 +584,8 @@ int shrincs_verify_scalar(
     const uint8_t *sf_root = pubkey + 32;
 
     if (signature[0] == FXMSS_HEIGHT) {
-        return verify_stateless_scalar(message, message_len, signature, signature_len, ctx, ctx_len, pk_seed, sl_root, sf_root);
+        return verify_stateless(message, message_len, signature, signature_len, ctx, ctx_len, pk_seed, sl_root, sf_root);
     } else {
-        return verify_stateful_scalar(message, message_len, signature, signature_len, ctx, ctx_len, pk_seed, sl_root, sf_root);
+        return verify_stateful(message, message_len, signature, signature_len, ctx, ctx_len, pk_seed, sl_root, sf_root);
     }
 }

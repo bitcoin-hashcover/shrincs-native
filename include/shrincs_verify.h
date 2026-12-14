@@ -15,19 +15,20 @@ extern "C" {
 #define SHRINCS_SF_SIGNATURE_SIZE_MAX 4619u
 #define SHRINCS_MAX_CTX_SIZE          255u
 
-/* Available x86-64 verification backends (selected automatically via CPUID) */
+/* Verification backends. Existing numeric values are stable. */
 typedef enum {
     SHRINCS_BACKEND_AUTO = 0,
     SHRINCS_BACKEND_SCALAR = 1,
     SHRINCS_BACKEND_AVX2 = 2,
     SHRINCS_BACKEND_SHANI = 3,
     SHRINCS_BACKEND_AVX512_SHANI = 4,
+    SHRINCS_BACKEND_ARM_SHA256 = 5,
     SHRINCS_BACKEND_COUNT
 } shrincs_backend_t;
 
 /*
  * Verify a SHRINCS signature (stateful FXMSS or stateless SLH-DSA fallback)
- * using the fastest CPUID-detected backend.
+ * using the preferred backend supported by this CPU.
  *
  * Returns 1 if valid, 0 if invalid.
  */
@@ -50,7 +51,7 @@ int shrincs_verify_with_backend(
     const uint8_t *pubkey, size_t pubkey_len
 );
 
-/* Query CPUID support and active backend */
+/* Query CPU support and active backend */
 int shrincs_backend_supported(shrincs_backend_t backend);
 shrincs_backend_t shrincs_active_backend(void);
 const char *shrincs_backend_name(shrincs_backend_t backend);
