@@ -1,8 +1,8 @@
-# shrincs-x86
+# shrincs-native
 
 High-speed native x86-64 and ARM64 signature verifier for [SHRINCS](https://github.com/SHRINCS/shrincs-bip) (draft BIP PR #2407) with a zero-dependency C11 interface and runtime CPU dispatch.
 
-Verifies a first stateful SHRINCS signature (548 B) in **1.80 us** (**~555k sig/s**) and a stateless fallback signature (5,777 B) in **12.44 us** (**~80.4k sig/s**) on a single quiet Zen 5 core with AVX-512 and SHA-NI (`make bench`, same signature repeated). On the same quiet core, `libsecp256k1` BIP-340 Schnorr takes **21.8 us** (45.9k sig/s) and `jonasnick/shrincs-bench` takes **8.12 us** stateful / **52.63 us** stateless (~4.5x / ~4.2x slower).
+Verifies a first stateful SHRINCS signature (548 B) in **1.73 us** (**~578k sig/s**) and a stateless fallback signature (5,777 B) in **11.98 us** (**~83.5k sig/s**) on a single quiet Zen 5 core with AVX-512 and SHA-NI (`make bench`, same signature repeated). On the same quiet core, `libsecp256k1` BIP-340 Schnorr takes **21.8 us** (45.9k sig/s) and `jonasnick/shrincs-bench` takes **8.12 us** stateful / **52.63 us** stateless (~4.7x / ~4.4x slower).
 
 On this Zen 5 core, only the AVX-512 backend verified stateless signatures faster than Schnorr. See the x86-64 tables below.
 
@@ -20,19 +20,19 @@ Median ns (verifications/s) across 200 samples per vector (50 for `scalar`). Rep
 
 | Backend | `sf_uxmss_q0` (548 B) | `sf_bxmss_d5` (612 B) | `sf_uxmss_q100` (2,155 B) | `sf_uxmss_q255` (4,619 B) | `sl_fallback` (5,777 B) |
 |---|---:|---:|---:|---:|---:|
-| `scalar` (portable C11) | 39,033 ns (25.6k/s) | 39,679 ns (25.2k/s) | 54,170 ns (18.5k/s) | 77,450 ns (12.9k/s) | 255,619 ns (3.9k/s) |
-| `avx2` (8-way ASM) | 8,110 ns (123.3k/s) | 8,659 ns (115.5k/s) | 22,311 ns (44.8k/s) | 44,173 ns (22.6k/s) | 54,714 ns (18.3k/s) |
-| `shani` (2-way SHA-NI ASM) | 4,313 ns (231.9k/s) | 4,430 ns (225.7k/s) | 6,723 ns (148.7k/s) | 10,409 ns (96.1k/s) | 28,481 ns (35.1k/s) |
-| `avx512+shani` (16-way + SHA-NI ASM) | **1,801 ns (555.2k/s)** | **2,021 ns (494.8k/s)** | **4,182 ns (239.1k/s)** | **7,911 ns (126.4k/s)** | **12,438 ns (80.4k/s)** |
+| `scalar` (portable C11) | 39,119 ns (25.6k/s) | 39,756 ns (25.2k/s) | 54,294 ns (18.4k/s) | 77,540 ns (12.9k/s) | 255,677 ns (3.9k/s) |
+| `avx2` (8-way ASM) | 8,101 ns (123.4k/s) | 8,654 ns (115.6k/s) | 22,310 ns (44.8k/s) | 44,200 ns (22.6k/s) | 54,701 ns (18.3k/s) |
+| `shani` (2-way SHA-NI ASM) | 4,298 ns (232.7k/s) | 4,439 ns (225.3k/s) | 6,721 ns (148.8k/s) | 10,408 ns (96.1k/s) | 28,504 ns (35.1k/s) |
+| `avx512+shani` (16-way + SHA-NI ASM) | **1,729 ns (578.4k/s)** | **1,928 ns (518.7k/s)** | **4,112 ns (243.2k/s)** | **7,819 ns (127.9k/s)** | **11,976 ns (83.5k/s)** |
 
 ### Comparison (same quiet Core 2)
 
-Each reference implementation was compiled from source and run on the same pinned quiet Core 2. Rows are not strictly identical in workload: `jonasnick/shrincs-bench` uses 16-64 distinct signatures from an earlier draft revision, while `shrincs-x86`, `21Fruits/shrincs-c`, `libshrincs`, and `libsecp256k1`'s `bench` repeat a single vector.
+Each reference implementation was compiled from source and run on the same pinned quiet Core 2. Rows are not strictly identical in workload: `jonasnick/shrincs-bench` uses 16-64 distinct signatures from an earlier draft revision, while `shrincs-native`, `21Fruits/shrincs-c`, `libshrincs`, and `libsecp256k1`'s `bench` repeat a single vector.
 
 | Implementation | Backend / scope | Stateful q=0 (548 B) | Stateless (5,777 B) | Notes |
 |---|---|---:|---:|---|
-| **`shrincs-x86` (`avx512+shani`)** | 16-way AVX-512 + SHA-NI ASM | **1.80 us** (555k/s) | **12.44 us** (80.4k/s) | `make bench` median (`p10`: 1.79 / 12.42 us) |
-| **`shrincs-x86` (`shani`)** | 2-way SHA-NI ASM (no AVX) | 4.31 us (232k/s) | 28.48 us (35.1k/s) | 1.88x / 1.85x faster than `jonasnick` 8-lane |
+| **`shrincs-native` (`avx512+shani`)** | 16-way AVX-512 + SHA-NI ASM | **1.73 us** (578k/s) | **11.98 us** (83.5k/s) | `make bench` median (`p10`: 1.73 / 11.96 us) |
+| **`shrincs-native` (`shani`)** | 2-way SHA-NI ASM (no AVX) | 4.30 us (233k/s) | 28.50 us (35.1k/s) | 1.89x / 1.85x faster than `jonasnick` 8-lane |
 | [`jonasnick/shrincs-bench`](https://github.com/jonasnick/shrincs-bench) | 8-lane C++ + Bitcoin Core SHA-NI | 8.12 us (123k/s) | 52.63 us (19.0k/s) | distinct sigs, `g++ -O2 -march=native`, older draft |
 | [`jonasnick/shrincs-bench`](https://github.com/jonasnick/shrincs-bench) | 1-way Bitcoin Core SHA-NI | 10.99 us (91k/s) | 67.49 us (14.8k/s) | as above |
 | `bitcoin-core/secp256k1` (`bench`) | x86-64 ASM (`schnorrsig_verify`, 64 B) | 21.8 us (45.9k/s) | -- | raw sig/s (SHRINCS sigs are 8.6x-90x larger) |
@@ -44,10 +44,12 @@ Each reference implementation was compiled from source and run on the same pinne
 Things to keep in mind:
 
 - Comparisons against Schnorr/ECDSA are raw verifications per second, not per byte. A SHRINCS signature is 8.6x (548 B) to 90x (5,777 B) larger than a 64 B BIP-340 Schnorr signature.
-- Stateful cost grows with the signature counter `q`: at `q=255` (4,619 B), `avx512+shani` takes 7.91 us (126k sig/s).
+- Stateful cost grows with the signature counter `q`: at `q=255` (4,619 B), `avx512+shani` takes 7.82 us (128k sig/s).
 - `libsecp256k1` `schnorrsig_verify` is timed without x-only pubkey parsing (+1.2 us) and without batch verification.
 
 ## Architecture
+
+### ARM64
 
 On ARM64, the build compiles [the shared C verifier](src/shrincs_generic.c) once with scalar SHA-256 and once with [Arm SHA-256 intrinsics](src/sha256_arm.h). The accelerated backend also uses [Arm assembly](src/asm/sha256_arm.S) for WOTS chains and the stateful FXMSS authentication path. It computes the first four SHA-256 rounds once per WOTS key and keeps the current FXMSS node in registers between levels. The scalar backend and CPU detection code remain independent of the SHA-2 extension.
 
@@ -55,8 +57,8 @@ On Linux, `auto` checks `HWCAP_SHA2`. On Apple Silicon it checks `hw.optional.ar
 
 ### x86-64
 
-- **Zero-spill 32-ZMM 16-way SHA-256 (`src/asm/sha256_avx512.S`):** All 8 state words and 16 message-schedule words stay register-resident, sharing `.Lrounds32_63_avx512` across WOTS and FORS to fit the entire hot verifier inside Zen 5's 32 KiB L1i cache.
-- **Fused VBMI2 bucket sort + zero-STLF WOTS-LPT + `T||WOTS` SHA-NI overlap:** Sorts 32 (WOTS+C) or 35 (WOTS-TW) chains branchlessly via `vpcmpeqb` + `vpcompressb`, schedules 16 AVX-512 lanes with live masked broadcasts (`vpbroadcastd {%k1}`), and hides the final `<= 7` straggler chains inside the idle 50% SHA-NI pipeline slots of `T_sf`/`T_sl` prefix blocks (`sha256_t_and_wots1_2x_shani`).
+- **Zero-spill 32-ZMM 16-way SHA-256 with `AHEAD12` scheduling (`src/asm/sha256_avx512.S`):** All 8 state words and 16 message-schedule words stay register-resident, computing `W[r+12]` during round `r` so rounds `4..15` absorb `W[16..27]` in idle shift-pipe slots, rounds `52..63` run pure `RND`-only with zero schedule contention, and shared `.Lrounds20_63_avx512` keeps `sha256_avx512.o` at 15.2 KiB (100% L1i + Op-Cache resident).
+- **Fused VBMI2 bucket sort + zero-GPR-crossing WOTS-LPT + fused `tail+T+XMSS/FXMSS` (`src/asm/sha256_shani.S`):** Sorts 32 (WOTS+C) or 35 (WOTS-TW) chains branchlessly via `vpcmpeqb` + `vpcompressb`, bulk-bswaps `sig_chains` and uses memory-broadcast table lookups (`vpbroadcastd {%k1}`) + `vphminposuw` for zero GPR-to-ZMM crossings on refills, and hands the final `<= 7` stragglers into a single uninterrupted SHA-NI call (`sha256_tail_T_and_xmss_shani` / `sha256_tail_T_and_fxmss_shani`) that keeps `T` state live in registers across `T||WOTS` overlap straight into the Merkle path.
 - **Algebraic-split `sha256msg2` SHA-NI pipeline (`src/asm/sha256_shani.S`):** Exploits the exact linearity of `sha256msg2` in lane 3 (`((x3 + y0) + s1(res1)) == ((x3 + s1(res1)) + y0) mod 2^32`) to move `psrldq $4` off the critical path and defer lane-3 addition after `sha256msg2`, cutting single-stream chained SHA-NI latency by ~2.2 ns/block (-9%) on Zen 5.
 - **Super-pipelined prologues & Merkle paths:** Overlaps `pk_seed` midstate with `H_msg` block 0, overlaps `outer block 0` rounds `0..7` (`R || pk_seed`) inside `inner`'s final block, overlaps next-level FXMSS/XMSS rounds `0..3` inside rounds `48..51`, and uses direct `st0/st1 -> MSG1..3` shuffles with branchless `pblendvb` traversal.
 - **Zero-gather 10-way FORS verifier:** Evaluates all 14 FORS levels in one assembly call using in-lane 4x4 transposes, opmask (`%k1`) left/right swaps, and pruned `W14=0`/`W15=944` message schedules.

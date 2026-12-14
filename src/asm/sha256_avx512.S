@@ -83,8 +83,7 @@
     .long 16<<16, 17<<16, 18<<16, 19<<16, 20<<16, 21<<16, 22<<16, 23<<16
     .long 24<<16, 25<<16, 26<<16, 27<<16, 28<<16, 29<<16, 30<<16, 31<<16
     .long 32<<16, 33<<16, 34<<16, 35<<16
-
-.p2align 6
+/* .Lw5hi_tbl immediately follows .Lw4_tbl at offset +144 (16-byte aligned!) */
 .Lw5hi_tbl:
     .long 15<<16, 14<<16, 13<<16, 12<<16, 11<<16, 10<<16,  9<<16,  8<<16
     .long  7<<16,  6<<16,  5<<16,  4<<16,  3<<16,  2<<16,  1<<16,  0<<16
@@ -92,27 +91,30 @@
 .text
 
 /* ============================================================================
- * 3-cycle critical-path SHA-256 Round & Message Schedule Macros
+ * Zen 5 Oldest-First Priority SHA-256 Round & Message Schedule Macros:
+ *   - Issues critical e-rotates (vprord $6/$11/$25) + S1 + e_new FIRST, ahead of
+ *     a-rotates and batched SCHED512, preventing Zen 5's 2-pipe shift queue from
+ *     starving the critical state recurrence!
  * ============================================================================ */
 .macro RND512_BASE base, a, b, c, d, e, f, g, h, w_reg, k_off
     vpaddd      \k_off(\base){1to16}, \h, \h
     vpaddd      \w_reg, \h, \h
     vpaddd      \h, \d, \d
-    vmovdqa32   \e, %zmm27
-    vpternlogd  $0xca, \g, \f, %zmm27
     vprord      $6,  \e, %zmm24
     vprord      $11, \e, %zmm25
     vprord      $25, \e, %zmm26
+    vmovdqa32   \e, %zmm27
+    vpternlogd  $0xca, \g, \f, %zmm27
+    vpternlogd  $0x96, %zmm25, %zmm24, %zmm26
     vpaddd      %zmm27, \d, \d
     vpaddd      %zmm27, \h, \h
-    vpternlogd  $0x96, %zmm25, %zmm24, %zmm26
-    vmovdqa32   \a, %zmm28
-    vpternlogd  $0xe8, \c, \b, %zmm28
+    vpaddd      %zmm26, \d, \d
+    vpaddd      %zmm26, \h, \h
     vprord      $2,  \a, %zmm24
     vprord      $13, \a, %zmm25
     vprord      $22, \a, %zmm29
-    vpaddd      %zmm26, \d, \d
-    vpaddd      %zmm26, \h, \h
+    vmovdqa32   \a, %zmm28
+    vpternlogd  $0xe8, \c, \b, %zmm28
     vpternlogd  $0x96, %zmm25, %zmm24, %zmm29
     vpaddd      %zmm28, \h, \h
     vpaddd      %zmm29, \h, \h
@@ -125,21 +127,21 @@
 .macro RND512_ZERO a, b, c, d, e, f, g, h, k_off
     vpaddd      \k_off(%r8){1to16}, \h, \h
     vpaddd      \h, \d, \d
-    vmovdqa32   \e, %zmm27
-    vpternlogd  $0xca, \g, \f, %zmm27
     vprord      $6,  \e, %zmm24
     vprord      $11, \e, %zmm25
     vprord      $25, \e, %zmm26
+    vmovdqa32   \e, %zmm27
+    vpternlogd  $0xca, \g, \f, %zmm27
+    vpternlogd  $0x96, %zmm25, %zmm24, %zmm26
     vpaddd      %zmm27, \d, \d
     vpaddd      %zmm27, \h, \h
-    vpternlogd  $0x96, %zmm25, %zmm24, %zmm26
-    vmovdqa32   \a, %zmm28
-    vpternlogd  $0xe8, \c, \b, %zmm28
+    vpaddd      %zmm26, \d, \d
+    vpaddd      %zmm26, \h, \h
     vprord      $2,  \a, %zmm24
     vprord      $13, \a, %zmm25
     vprord      $22, \a, %zmm29
-    vpaddd      %zmm26, \d, \d
-    vpaddd      %zmm26, \h, \h
+    vmovdqa32   \a, %zmm28
+    vpternlogd  $0xe8, \c, \b, %zmm28
     vpternlogd  $0x96, %zmm25, %zmm24, %zmm29
     vpaddd      %zmm28, \h, \h
     vpaddd      %zmm29, \h, \h
@@ -148,21 +150,21 @@
 .macro RND512_CONST a, b, c, d, e, f, g, h, mem_expr
     vpaddd      \mem_expr{1to16}, \h, \h
     vpaddd      \h, \d, \d
-    vmovdqa32   \e, %zmm27
-    vpternlogd  $0xca, \g, \f, %zmm27
     vprord      $6,  \e, %zmm24
     vprord      $11, \e, %zmm25
     vprord      $25, \e, %zmm26
+    vmovdqa32   \e, %zmm27
+    vpternlogd  $0xca, \g, \f, %zmm27
+    vpternlogd  $0x96, %zmm25, %zmm24, %zmm26
     vpaddd      %zmm27, \d, \d
     vpaddd      %zmm27, \h, \h
-    vpternlogd  $0x96, %zmm25, %zmm24, %zmm26
-    vmovdqa32   \a, %zmm28
-    vpternlogd  $0xe8, \c, \b, %zmm28
+    vpaddd      %zmm26, \d, \d
+    vpaddd      %zmm26, \h, \h
     vprord      $2,  \a, %zmm24
     vprord      $13, \a, %zmm25
     vprord      $22, \a, %zmm29
-    vpaddd      %zmm26, \d, \d
-    vpaddd      %zmm26, \h, \h
+    vmovdqa32   \a, %zmm28
+    vpternlogd  $0xe8, \c, \b, %zmm28
     vpternlogd  $0x96, %zmm25, %zmm24, %zmm29
     vpaddd      %zmm28, \h, \h
     vpaddd      %zmm29, \h, \h
@@ -182,53 +184,66 @@
     vpaddd      %zmm30, \w0, \w0
 .endm
 
-/* 16 rounds using %rax as K pointer (keeps %r8 read-only!) */
-.macro ROUNDS_16_AT_RAX
-    SCHED512 %zmm8,  %zmm9,  %zmm17, %zmm22
-    RND512_BASE %rax, %zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3, %zmm8,   0
-    SCHED512 %zmm9,  %zmm10, %zmm18, %zmm23
-    RND512_BASE %rax, %zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2, %zmm9,   4
-    SCHED512 %zmm10, %zmm11, %zmm19, %zmm8
-    RND512_BASE %rax, %zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1, %zmm10,  8
-    SCHED512 %zmm11, %zmm12, %zmm20, %zmm9
-    RND512_BASE %rax, %zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0, %zmm11, 12
-    SCHED512 %zmm12, %zmm13, %zmm21, %zmm10
-    RND512_BASE %rax, %zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7, %zmm12, 16
-    SCHED512 %zmm13, %zmm14, %zmm22, %zmm11
-    RND512_BASE %rax, %zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6, %zmm13, 20
-    SCHED512 %zmm14, %zmm15, %zmm23, %zmm12
-    RND512_BASE %rax, %zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5, %zmm14, 24
-    SCHED512 %zmm15, %zmm16, %zmm8,  %zmm13
-    RND512_BASE %rax, %zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4, %zmm15, 28
-    SCHED512 %zmm16, %zmm17, %zmm9,  %zmm14
-    RND512_BASE %rax, %zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3, %zmm16, 32
-    SCHED512 %zmm17, %zmm18, %zmm10, %zmm15
-    RND512_BASE %rax, %zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2, %zmm17, 36
-    SCHED512 %zmm18, %zmm19, %zmm11, %zmm16
-    RND512_BASE %rax, %zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1, %zmm18, 40
-    SCHED512 %zmm19, %zmm20, %zmm12, %zmm17
-    RND512_BASE %rax, %zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0, %zmm19, 44
-    SCHED512 %zmm20, %zmm21, %zmm13, %zmm18
-    RND512_BASE %rax, %zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7, %zmm20, 48
-    SCHED512 %zmm21, %zmm22, %zmm14, %zmm19
-    RND512_BASE %rax, %zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6, %zmm21, 52
-    SCHED512 %zmm22, %zmm23, %zmm15, %zmm20
-    RND512_BASE %rax, %zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5, %zmm22, 56
-    SCHED512 %zmm23, %zmm8,  %zmm16, %zmm21
-    RND512_BASE %rax, %zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4, %zmm23, 60
-.endm
-
-/* Shared rounds 32..63 helper (4.2 KiB once instead of duplicated in F + FORS!) */
+/* Shared rounds 20..63 helper with AHEAD12 scheduling (RND(r), SCHED(r+12)):
+ *   - Enters at round 20 with W16..W31 in zmm8..zmm23 and (a..h) in zmm0..zmm7!
+ *   - Runs 2x16-round loop for rounds 20..51 (computing W32..W63 12 rounds ahead),
+ *     then falls straight through into 12 PURE RND-only rounds 52..63 (zero SCHED!).
+ *   - Shrinks sha256_avx512.o by ~6.5 KiB (100% Op-Cache resident across F + FORS)! */
 .p2align 5
-.Lrounds32_63_avx512:
-    leaq        128(%r8), %rax
+.Lrounds20_63_avx512:
+    leaq        80(%r8), %rax
     movl        $2, %r9d
 .p2align 4
-.Lr32_63_loop:
-    ROUNDS_16_AT_RAX
+.Lr20_51_loop:
+    RND512_BASE %rax, %zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7, %zmm12,  0
+    SCHED512 %zmm8,  %zmm9,  %zmm17, %zmm22     /* W32 / W48 */
+    RND512_BASE %rax, %zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6, %zmm13,  4
+    SCHED512 %zmm9,  %zmm10, %zmm18, %zmm23     /* W33 / W49 */
+    RND512_BASE %rax, %zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5, %zmm14,  8
+    SCHED512 %zmm10, %zmm11, %zmm19, %zmm8      /* W34 / W50 */
+    RND512_BASE %rax, %zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4, %zmm15, 12
+    SCHED512 %zmm11, %zmm12, %zmm20, %zmm9      /* W35 / W51 */
+    RND512_BASE %rax, %zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3, %zmm16, 16
+    SCHED512 %zmm12, %zmm13, %zmm21, %zmm10     /* W36 / W52 */
+    RND512_BASE %rax, %zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2, %zmm17, 20
+    SCHED512 %zmm13, %zmm14, %zmm22, %zmm11     /* W37 / W53 */
+    RND512_BASE %rax, %zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1, %zmm18, 24
+    SCHED512 %zmm14, %zmm15, %zmm23, %zmm12     /* W38 / W54 */
+    RND512_BASE %rax, %zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0, %zmm19, 28
+    SCHED512 %zmm15, %zmm16, %zmm8,  %zmm13     /* W39 / W55 */
+    RND512_BASE %rax, %zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7, %zmm20, 32
+    SCHED512 %zmm16, %zmm17, %zmm9,  %zmm14     /* W40 / W56 */
+    RND512_BASE %rax, %zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6, %zmm21, 36
+    SCHED512 %zmm17, %zmm18, %zmm10, %zmm15     /* W41 / W57 */
+    RND512_BASE %rax, %zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5, %zmm22, 40
+    SCHED512 %zmm18, %zmm19, %zmm11, %zmm16     /* W42 / W58 */
+    RND512_BASE %rax, %zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4, %zmm23, 44
+    SCHED512 %zmm19, %zmm20, %zmm12, %zmm17     /* W43 / W59 */
+    RND512_BASE %rax, %zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3, %zmm8,  48
+    SCHED512 %zmm20, %zmm21, %zmm13, %zmm18     /* W44 / W60 */
+    RND512_BASE %rax, %zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2, %zmm9,  52
+    SCHED512 %zmm21, %zmm22, %zmm14, %zmm19     /* W45 / W61 */
+    RND512_BASE %rax, %zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1, %zmm10, 56
+    SCHED512 %zmm22, %zmm23, %zmm15, %zmm20     /* W46 / W62 */
+    RND512_BASE %rax, %zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0, %zmm11, 60
+    SCHED512 %zmm23, %zmm8,  %zmm16, %zmm21     /* W47 / W63 */
     addq        $64, %rax
     decl        %r9d
-    jnz         .Lr32_63_loop
+    jnz         .Lr20_51_loop
+
+    /* Final 12 rounds (52..63): PURE RND512, ZERO SCHED512! (%rax = K[52]) */
+    RND512_BASE %rax, %zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7, %zmm12,  0
+    RND512_BASE %rax, %zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6, %zmm13,  4
+    RND512_BASE %rax, %zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5, %zmm14,  8
+    RND512_BASE %rax, %zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4, %zmm15, 12
+    RND512_BASE %rax, %zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3, %zmm16, 16
+    RND512_BASE %rax, %zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2, %zmm17, 20
+    RND512_BASE %rax, %zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1, %zmm18, 24
+    RND512_BASE %rax, %zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0, %zmm19, 28
+    RND512_BASE %rax, %zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7, %zmm20, 32
+    RND512_BASE %rax, %zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6, %zmm21, 36
+    RND512_BASE %rax, %zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5, %zmm22, 40
+    RND512_BASE %rax, %zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4, %zmm23, 44
     ret
 
 /* ============================================================================
@@ -263,38 +278,26 @@
     vpbroadcastd 56(%rdi), %zmm6
     vpbroadcastd 60(%rdi), %zmm7
 
-    /* Rounds 4..15 */
+    /* Rounds 4..31 with AHEAD12 scheduling (RND(r), SCHED(r+12)):
+     * Rounds 4..15 absorb W16..W27 in their idle shift-pipe slots! */
     RND512 %zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7, %zmm12, 16
+    vpaddd      80(%rdi){1to16}, %zmm17, %zmm8   /* W16 */
     RND512 %zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6, %zmm13, 20
+    vpbroadcastd 84(%rdi), %zmm9                /* W17 */
     RND512 %zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5, %zmm14, 24
-    RND512 %zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4, %zmm15, 28
-    RND512 %zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3, %zmm16, 32
-    RND512 %zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2, %zmm17, 36
-    RND512_ZERO  %zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1, 40
-    RND512_ZERO  %zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0, 44
-    RND512_ZERO  %zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7, 48
-    RND512_ZERO  %zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6, 52
-    RND512_ZERO  %zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5, 56
-    RND512_CONST %zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4, .Lconst_k15_f(%rip)
-
-    /* Specialized rounds 16..31 */
-    vpaddd      80(%rdi){1to16}, %zmm17, %zmm8
-    RND512 %zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3, %zmm8, 64
-    vpbroadcastd 84(%rdi), %zmm9
-    RND512_CONST %zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2, 96(%rdi)
-    vprord      $17, %zmm8, %zmm27
+    vprord      $17, %zmm8, %zmm27              /* W18 */
     vprord      $19, %zmm8, %zmm28
     vpsrld      $10, %zmm8, %zmm10
     vpternlogd  $0x96, %zmm28, %zmm27, %zmm10
     vpaddd      88(%rdi){1to16}, %zmm10, %zmm10
-    RND512 %zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1, %zmm10, 72
-    vprord      $7,  %zmm12, %zmm27
+    RND512 %zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4, %zmm15, 28
+    vprord      $7,  %zmm12, %zmm27             /* W19 */
     vprord      $18, %zmm12, %zmm28
     vpsrld      $3,  %zmm12, %zmm11
     vpternlogd  $0x96, %zmm28, %zmm27, %zmm11
     vpaddd      92(%rdi){1to16}, %zmm11, %zmm11
-    RND512 %zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0, %zmm11, 76
-    vprord      $7,  %zmm13, %zmm27
+    RND512 %zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3, %zmm16, 32
+    vprord      $7,  %zmm13, %zmm27             /* W20 */
     vprord      $18, %zmm13, %zmm28
     vpsrld      $3,  %zmm13, %zmm29
     vpternlogd  $0x96, %zmm28, %zmm27, %zmm29
@@ -304,8 +307,8 @@
     vpternlogd  $0x96, %zmm28, %zmm27, %zmm30
     vpaddd      %zmm29, %zmm12, %zmm12
     vpaddd      %zmm30, %zmm12, %zmm12
-    RND512 %zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7, %zmm12, 80
-    vprord      $7,  %zmm14, %zmm27
+    RND512 %zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2, %zmm17, 36
+    vprord      $7,  %zmm14, %zmm27             /* W21 */
     vprord      $18, %zmm14, %zmm28
     vpsrld      $3,  %zmm14, %zmm29
     vpternlogd  $0x96, %zmm28, %zmm27, %zmm29
@@ -315,8 +318,8 @@
     vpternlogd  $0x96, %zmm28, %zmm27, %zmm30
     vpaddd      %zmm29, %zmm13, %zmm13
     vpaddd      %zmm30, %zmm13, %zmm13
-    RND512 %zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6, %zmm13, 84
-    vprord      $7,  %zmm15, %zmm27
+    RND512_ZERO  %zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1, 40
+    vprord      $7,  %zmm15, %zmm27             /* W22 */
     vprord      $18, %zmm15, %zmm28
     vpsrld      $3,  %zmm15, %zmm29
     vpternlogd  $0x96, %zmm28, %zmm27, %zmm29
@@ -327,55 +330,56 @@
     vpaddd      .Lconst_816(%rip){1to16}, %zmm14, %zmm14
     vpaddd      %zmm29, %zmm14, %zmm14
     vpaddd      %zmm30, %zmm14, %zmm14
-    RND512 %zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5, %zmm14, 88
-    SCHED512 %zmm15, %zmm16, %zmm8, %zmm13
-    RND512 %zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4, %zmm15, 92
-    SCHED512 %zmm16, %zmm17, %zmm9, %zmm14
-    RND512 %zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3, %zmm16, 96
-    vprord      $17, %zmm15, %zmm27
+    RND512_ZERO  %zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0, 44
+    SCHED512 %zmm15, %zmm16, %zmm8, %zmm13      /* W23 */
+    RND512_ZERO  %zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7, 48
+    SCHED512 %zmm16, %zmm17, %zmm9, %zmm14      /* W24 */
+    RND512_ZERO  %zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6, 52
+    vprord      $17, %zmm15, %zmm27             /* W25 */
     vprord      $19, %zmm15, %zmm28
     vpsrld      $10, %zmm15, %zmm30
     vpternlogd  $0x96, %zmm28, %zmm27, %zmm30
     vpaddd      %zmm10, %zmm17, %zmm17
     vpaddd      %zmm30, %zmm17, %zmm17
-    RND512 %zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2, %zmm17, 100
-    vprord      $17, %zmm16, %zmm27
+    RND512_ZERO  %zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5, 56
+    vprord      $17, %zmm16, %zmm27             /* W26 */
     vprord      $19, %zmm16, %zmm28
     vpsrld      $10, %zmm16, %zmm18
     vpternlogd  $0x96, %zmm28, %zmm27, %zmm18
     vpaddd      %zmm11, %zmm18, %zmm18
-    RND512 %zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1, %zmm18, 104
-    vprord      $17, %zmm17, %zmm27
+    RND512_CONST %zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4, .Lconst_k15_f(%rip)
+    vprord      $17, %zmm17, %zmm27             /* W27 */
     vprord      $19, %zmm17, %zmm28
     vpsrld      $10, %zmm17, %zmm19
     vpternlogd  $0x96, %zmm28, %zmm27, %zmm19
     vpaddd      %zmm12, %zmm19, %zmm19
-    RND512 %zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0, %zmm19, 108
-    vprord      $17, %zmm18, %zmm27
+
+    /* Rounds 16..31: RND(r), SCHED(r+12) -> precomputes W28..W43! */
+    RND512 %zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3, %zmm8, 64
+    vprord      $17, %zmm18, %zmm27             /* W28 */
     vprord      $19, %zmm18, %zmm28
     vpsrld      $10, %zmm18, %zmm20
     vpternlogd  $0x96, %zmm28, %zmm27, %zmm20
     vpaddd      %zmm13, %zmm20, %zmm20
-    RND512 %zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7, %zmm20, 112
-    vprord      $17, %zmm19, %zmm27
+    RND512_CONST %zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2, 96(%rdi)
+    vprord      $17, %zmm19, %zmm27             /* W29 */
     vprord      $19, %zmm19, %zmm28
     vpsrld      $10, %zmm19, %zmm21
     vpternlogd  $0x96, %zmm28, %zmm27, %zmm21
     vpaddd      %zmm14, %zmm21, %zmm21
-    RND512 %zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6, %zmm21, 116
-    vprord      $17, %zmm20, %zmm27
+    RND512 %zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1, %zmm10, 72
+    vprord      $17, %zmm20, %zmm27             /* W30 */
     vprord      $19, %zmm20, %zmm28
     vpsrld      $10, %zmm20, %zmm22
     vpternlogd  $0x96, %zmm28, %zmm27, %zmm22
     vpaddd      .Lconst_s0_816(%rip){1to16}, %zmm22, %zmm22
     vpaddd      %zmm15, %zmm22, %zmm22
-    RND512 %zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5, %zmm22, 120
-    vpbroadcastd .Lconst_816(%rip), %zmm23
-    SCHED512 %zmm23, %zmm8, %zmm16, %zmm21
-    RND512 %zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4, %zmm23, 124
+    RND512 %zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0, %zmm11, 76
+    vpbroadcastd .Lconst_816(%rip), %zmm23      /* W31 */
+    SCHED512 %zmm23, %zmm8,  %zmm16, %zmm21
 
-    /* Shared rounds 32..63 (keeps hot loop 100% resident in Op Cache across F & FORS!) */
-    call        .Lrounds32_63_avx512
+    /* Shared rounds 20..63 (keeps entire F + FORS hot path ~14 KiB -> 100% Op-Cache resident!) */
+    call        .Lrounds20_63_avx512
 
     vpaddd      0(%rdi){1to16},  %zmm4, %zmm0
     vpaddd      4(%rdi){1to16},  %zmm5, %zmm1
@@ -536,15 +540,14 @@ sha256_wots_lpt_avx512:
     vmovdqu32   448(%r12), %zmm3; vpshufb %zmm10, %zmm3, %zmm3; vmovdqa32 %zmm3, 1152(%rsp)
     cmpl        $32, 692(%rsp)
     jbe         .Llpt_bswap_done
-    vmovdqu     512(%r12), %xmm0; vpshufb %xmm10, %xmm0, %xmm0; vmovdqa   %xmm0, 1216(%rsp)
-    vmovdqu     528(%r12), %xmm1; vpshufb %xmm10, %xmm1, %xmm1; vmovdqa   %xmm1, 1232(%rsp)
-    vmovdqu     544(%r12), %xmm2; vpshufb %xmm10, %xmm2, %xmm2; vmovdqa   %xmm2, 1248(%rsp)
+    vmovdqu32   512(%r12), %ymm0; vpshufb %ymm10, %ymm0, %ymm0; vmovdqa32 %ymm0, 1216(%rsp)
+    vmovdqu     544(%r12), %xmm1; vpshufb %xmm10, %xmm1, %xmm1; vmovdqa   %xmm1, 1248(%rsp)
 .Llpt_bswap_done:
     leaq        704(%rsp), %r12         /* r12 = pre-bswapped sig_chains! */
 
     /* Fast path when q_len >= 16 (99.9% of WOTS+C / WOTS-TW):
      *   - 16 loads into zmm0..zmm3 + 8 in-lane vpunpck (already host-endian, ZERO vpshufb!)
-     *   - w4 = q_id[0..15] << 16 in 2 ops; w5hi = (15 - q_rem[0..15]) << 16 in 3 ops! */
+     *   - lane_rem stays LIVE in %xmm31 across ALL .Lf16_core_regs calls (ZERO 400(%rsp) STLF!) */
     cmpl        $16, %r9d
     jb          .Llpt_init_small
 
@@ -701,6 +704,7 @@ sha256_wots_lpt_avx512:
     vpmovmskb   %xmm6, %ecx             /* done_mask */
 
     movq        672(%rsp), %rsi         /* wots_pk */
+    leaq        .Lw4_tbl(%rip), %r9     /* hoisted table base (+0=w4, +144=w5hi) */
 
 .p2align 4
 .Llpt_refill_loop:
@@ -738,10 +742,8 @@ sha256_wots_lpt_avx512:
     movb        %r10b, 384(%rsp, %rax, 1)
     vpbroadcastb (%r13, %r11, 1), %xmm15 {%k1} /* ZERO GPR->XMM crossing! */
 
-    leaq        .Lw5hi_tbl(%rip), %r11
-    vpbroadcastd (%r11, %rdx, 4), %zmm5 {%k1}  /* ZERO GPR->ZMM crossing! */
-    leaq        .Lw4_tbl(%rip), %r11
-    vpbroadcastd (%r11, %r10, 4), %zmm4 {%k1}  /* ZERO GPR->ZMM crossing! */
+    vpbroadcastd 0(%r9, %r10, 4), %zmm4 {%k1}   /* w4_tbl[cid] */
+    vpbroadcastd 144(%r9, %rdx, 4), %zmm5 {%k1} /* w5hi_tbl[rem] */
 
     movl        %r10d, %r11d
     shll        $4, %r11d
@@ -771,7 +773,7 @@ sha256_wots_lpt_avx512:
     testl       %r15d, %r15d
     jz          .Llpt_done
 
-    /* Ensure zmm0..zmm3 are stored to 0..192(%rsp) (handles q_len < 5 case too!) */
+    /* Ensure zmm0..zmm3 are stored to 0..192(%rsp) (handles q_len < 8 case too!) */
     vmovdqa32   %zmm0, 0(%rsp)
     vmovdqa32   %zmm1, 64(%rsp)
     vmovdqa32   %zmm2, 128(%rsp)
@@ -946,9 +948,6 @@ sha256_fors_10x_avx512:
     vpshldd     $16, %zmm7,  %zmm6,  %zmm20     /* W12 */
     vpshldd     $16, %zmm31, %zmm7,  %zmm21     /* W13 (W14=0, W15=944 pruned below!) */
 
-    vpbroadcastd 64(%rdi), %zmm8
-    vpbroadcastd 68(%rdi), %zmm9
-    vpbroadcastd 72(%rdi), %zmm10
     vpbroadcastd 76(%rdi), %zmm11
 
     vpbroadcastd 32(%rdi), %zmm0
@@ -960,36 +959,24 @@ sha256_fors_10x_avx512:
     vpbroadcastd 56(%rdi), %zmm6
     vpbroadcastd 60(%rdi), %zmm7
 
-    /* Rounds 4..15 */
+    /* Rounds 4..31 with AHEAD12 scheduling (RND(r), SCHED(r+12)):
+     * Rounds 4..15 absorb W16..W27 in their idle shift-pipe slots! */
     RND512 %zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7, %zmm12, 16
+    vpaddd      80(%rdi){1to16}, %zmm17, %zmm8   /* W16 */
     RND512 %zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6, %zmm13, 20
+    vpaddd      100(%rdi){1to16}, %zmm18, %zmm9  /* W17 */
     RND512 %zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5, %zmm14, 24
-    RND512 %zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4, %zmm15, 28
-    RND512 %zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3, %zmm16, 32
-    RND512 %zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2, %zmm17, 36
-    RND512 %zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1, %zmm18, 40
-    RND512 %zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0, %zmm19, 44
-    RND512 %zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7, %zmm20, 48
-    RND512 %zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6, %zmm21, 52
-    RND512_ZERO  %zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5, 56
-    RND512_CONST %zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4, .Lconst_k15_h(%rip)
-
-    /* Rounds 16..31 */
-    vpaddd      80(%rdi){1to16}, %zmm17, %zmm8
-    RND512 %zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3, %zmm8,  64
-    vpaddd      100(%rdi){1to16}, %zmm18, %zmm9
-    RND512 %zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2, %zmm9,  68
-    vprord      $17, %zmm8, %zmm27
+    vprord      $17, %zmm8, %zmm27               /* W18 */
     vprord      $19, %zmm8, %zmm28
     vpsrld      $10, %zmm8, %zmm10
     vpternlogd  $0x96, %zmm28, %zmm27, %zmm10
     vpaddd      88(%rdi){1to16}, %zmm10, %zmm10
     vpaddd      %zmm19, %zmm10, %zmm10
-    RND512 %zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1, %zmm10, 72
-    SCHED512 %zmm11, %zmm12, %zmm20, %zmm9
-    RND512 %zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0, %zmm11, 76
-    SCHED512 %zmm12, %zmm13, %zmm21, %zmm10
-    RND512 %zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7, %zmm12, 80
+    RND512 %zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4, %zmm15, 28
+    SCHED512 %zmm11, %zmm12, %zmm20, %zmm9       /* W19 */
+    RND512 %zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3, %zmm16, 32
+    SCHED512 %zmm12, %zmm13, %zmm21, %zmm10      /* W20 */
+    RND512 %zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2, %zmm17, 36
     /* W21: W14=0 pruned! */
     vprord      $7,  %zmm14, %zmm27
     vprord      $18, %zmm14, %zmm28
@@ -1001,7 +988,7 @@ sha256_fors_10x_avx512:
     vpternlogd  $0x96, %zmm28, %zmm27, %zmm30
     vpaddd      %zmm29, %zmm13, %zmm13
     vpaddd      %zmm30, %zmm13, %zmm13
-    RND512 %zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6, %zmm13, 84
+    RND512 %zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1, %zmm18, 40
     /* W22: W15=944 broadcast-add! */
     vprord      $7,  %zmm15, %zmm27
     vprord      $18, %zmm15, %zmm28
@@ -1014,19 +1001,21 @@ sha256_fors_10x_avx512:
     vpaddd      .Lconst_944(%rip){1to16}, %zmm14, %zmm14
     vpaddd      %zmm29, %zmm14, %zmm14
     vpaddd      %zmm30, %zmm14, %zmm14
-    RND512 %zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5, %zmm14, 88
-    SCHED512 %zmm15, %zmm16, %zmm8,  %zmm13
-    RND512 %zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4, %zmm15, 92
-    SCHED512 %zmm16, %zmm17, %zmm9,  %zmm14
-    RND512 %zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3, %zmm16, 96
-    SCHED512 %zmm17, %zmm18, %zmm10, %zmm15
-    RND512 %zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2, %zmm17, 100
-    SCHED512 %zmm18, %zmm19, %zmm11, %zmm16
-    RND512 %zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1, %zmm18, 104
-    SCHED512 %zmm19, %zmm20, %zmm12, %zmm17
-    RND512 %zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0, %zmm19, 108
-    SCHED512 %zmm20, %zmm21, %zmm13, %zmm18
-    RND512 %zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7, %zmm20, 112
+    RND512 %zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0, %zmm19, 44
+    SCHED512 %zmm15, %zmm16, %zmm8,  %zmm13      /* W23 */
+    RND512 %zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7, %zmm20, 48
+    SCHED512 %zmm16, %zmm17, %zmm9,  %zmm14      /* W24 */
+    RND512 %zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6, %zmm21, 52
+    SCHED512 %zmm17, %zmm18, %zmm10, %zmm15      /* W25 */
+    RND512_ZERO  %zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5, 56
+    SCHED512 %zmm18, %zmm19, %zmm11, %zmm16      /* W26 */
+    RND512_CONST %zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4, .Lconst_k15_h(%rip)
+    SCHED512 %zmm19, %zmm20, %zmm12, %zmm17      /* W27 */
+
+    /* Rounds 16..31: RND(r), SCHED(r+12) -> precomputes W28..W43! */
+    RND512 %zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3, %zmm8,  64
+    SCHED512 %zmm20, %zmm21, %zmm13, %zmm18      /* W28 */
+    RND512 %zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2, %zmm9,  68
     /* W29: s0(W14=0) == 0 pruned! */
     vprord      $17, %zmm19, %zmm27
     vprord      $19, %zmm19, %zmm28
@@ -1034,7 +1023,7 @@ sha256_fors_10x_avx512:
     vpternlogd  $0x96, %zmm28, %zmm27, %zmm30
     vpaddd      %zmm14, %zmm21, %zmm21
     vpaddd      %zmm30, %zmm21, %zmm21
-    RND512 %zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6, %zmm21, 116
+    RND512 %zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0,%zmm1, %zmm10, 72
     /* W30: W14=0 and s0(944)=0x60ec0071 compile-time constant! */
     vprord      $17, %zmm20, %zmm27
     vprord      $19, %zmm20, %zmm28
@@ -1042,14 +1031,13 @@ sha256_fors_10x_avx512:
     vpternlogd  $0x96, %zmm28, %zmm27, %zmm22
     vpaddd      .Lconst_s0_944(%rip){1to16}, %zmm22, %zmm22
     vpaddd      %zmm15, %zmm22, %zmm22
-    RND512 %zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4,%zmm5, %zmm22, 120
+    RND512 %zmm1,%zmm2,%zmm3,%zmm4,%zmm5,%zmm6,%zmm7,%zmm0, %zmm11, 76
     /* W31: W15=944 */
     vpbroadcastd .Lconst_944(%rip), %zmm23
     SCHED512 %zmm23, %zmm8,  %zmm16, %zmm21
-    RND512 %zmm5,%zmm6,%zmm7,%zmm0,%zmm1,%zmm2,%zmm3,%zmm4, %zmm23, 124
 
-    /* Shared rounds 32..63! */
-    call        .Lrounds32_63_avx512
+    /* Shared rounds 20..63! */
+    call        .Lrounds20_63_avx512
 
     vpaddd      0(%rdi){1to16},  %zmm4, %zmm0
     vpaddd      4(%rdi){1to16},  %zmm5, %zmm1
